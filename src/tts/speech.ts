@@ -37,7 +37,35 @@ export function getChineseVoices(): ChineseVoice[] {
   }));
 }
 
+let speechUnlocked = false;
+let activeUtterance: SpeechSynthesisUtterance | null = null;
+
+/**
+ * Odblokowuje Web Speech API w iOS Safari / PWA w ramach pierwszego gestu użytkownika
+ * (bez tego iOS potrafi zablokować późniejsze automatyczne odtwarzanie po zmianie fiszki).
+ */
+export function unlockSpeech(): void {
+  if (speechUnlocked || !isSpeechSupported()) return;
+  speechUnlocked = true;
+  try {
+    const synth = window.speechSynthesis;
+    synth.getVoices();
+    const warm = new SpeechSynthesisUtterance(' ');
+    warm.lang = 'zh-CN';
+    warm.volume = 0;
+    warm.rate = 2;
+    synth.speak(warm);
+  } catch {
+    // ignoruj ograniczenia przeglądarki
+  }
+}
+
 export function stopSpeech(): void {
+  if (activeUtterance) {
+    activeUtterance.onend = null;
+    activeUtterance.onerror = null;
+    activeUtterance = null;
+  }
   if (isSpeechSupported()) {
     window.speechSynthesis.cancel();
   }
@@ -49,10 +77,17 @@ export interface SpeakResult {
   usedOnlineVoice?: boolean;
 }
 
-export function speakChinese(text: string, options: { voiceURI?: string; rate?: number } = {}): SpeakResult {
+export function speakChinese(
+  text: string,
+  options: { voiceURI?: string; rate?: number; onEnd?: () => void } = {},
+): SpeakResult {
   const clean = text.trim();
-  if (!clean) return { ok: false, error: 'Brak tekstu do odtworzenia.' };
+  if (!clean) {
+    options.onEnd?.();
+    return { ok: false, error: 'Brak tekstu do odtworzenia.' };
+  }
   if (!isSpeechSupported()) {
+    options.onEnd?.();
     return { ok: false, error: 'Ta przeglądarka nie obsługuje syntezy mowy (Web Speech API).' };
   }
 
@@ -64,17 +99,36 @@ export function speakChinese(text: string, options: { voiceURI?: string; rate?: 
     (zhVoices[0] ? all.find((v) => v.voiceURI === zhVoices[0].voiceURI) : undefined);
 
   if (!preferred && all.length > 0 && zhVoices.length === 0) {
+    options.onEnd?.();
     return {
       ok: false,
       error: 'Brak zainstalowanego głosu chińskiego (zh-CN) w systemie lub przeglądarce.',
     };
   }
 
-  synth.cancel();
+  if (synth.speaking || synth.pending) {
+    synth.cancel();
+  }
+  if (synth.paused) {
+    synth.resume();
+  }
+
   const utter = new SpeechSynthesisUtterance(clean);
   utter.lang = preferred?.lang || 'zh-CN';
   if (preferred) utter.voice = preferred;
   utter.rate = options.rate ?? 0.9;
+  if (options.onEnd) {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      options.onEnd?.();
+    };
+    utter.onend = finish;
+    utter.onerror = finish;
+  }
+  // Trzymamy referencję, żeby GC w Safari/Chrome nie ubił callbacku onend przed końcem mowy!
+  activeUtterance = utter;
   synth.speak(utter);
 
   return { ok: true, usedOnlineVoice: preferred ? !preferred.localService : undefined };

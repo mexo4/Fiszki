@@ -229,6 +229,19 @@ export function HomePage() {
           <span className="mode-sub">słowa i zdania</span>
         </Link>
 
+        <Link className="mode-card" to="/tryby">
+          <span className="mode-icon ic-cyan" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#37d687" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+          </span>
+          <span className="mode-label">Tryby (mniejsze porcje)</span>
+          <span className="mode-sub">paczki, 100 najnowszych, sprint</span>
+        </Link>
+
         <Link className="mode-card" to={studyConfigUrl}>
           <span className="mode-icon ic-cyan" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#63d2ff" strokeWidth="2.2" strokeLinecap="round">

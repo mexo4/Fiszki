@@ -7,6 +7,8 @@
 export interface AppSettings {
   ttsVoiceURI: string;
   ttsRate: number;
+  ttsAutoPlay: boolean; // automatyczne odczytywanie fiszki po wyświetleniu
+  showStudyButtons: boolean; // opcjonalne przyciski Nie umiem / Umiem pod kartą (domyślnie false — czysty styl Quizlet)
   autoFillOffline: boolean;
   autoFillOnline: boolean;
   syncToken: string; // opcjonalny token GitHub z uprawnieniem `gist` (tylko lokalnie!)
@@ -20,6 +22,8 @@ const STORAGE_KEY = 'fiszki-chinski:settings';
 export const DEFAULT_SETTINGS: AppSettings = {
   ttsVoiceURI: '',
   ttsRate: 0.9,
+  ttsAutoPlay: true,
+  showStudyButtons: false,
   autoFillOffline: true,
   autoFillOnline: true,
   syncToken: '',
@@ -38,6 +42,8 @@ export function loadSettings(): AppSettings {
       ttsRate: typeof parsed.ttsRate === 'number' && parsed.ttsRate >= 0.5 && parsed.ttsRate <= 1.5
         ? parsed.ttsRate
         : DEFAULT_SETTINGS.ttsRate,
+      ttsAutoPlay: typeof parsed.ttsAutoPlay === 'boolean' ? parsed.ttsAutoPlay : DEFAULT_SETTINGS.ttsAutoPlay,
+      showStudyButtons: typeof parsed.showStudyButtons === 'boolean' ? parsed.showStudyButtons : DEFAULT_SETTINGS.showStudyButtons,
       autoFillOffline: typeof parsed.autoFillOffline === 'boolean' ? parsed.autoFillOffline : DEFAULT_SETTINGS.autoFillOffline,
       autoFillOnline: typeof parsed.autoFillOnline === 'boolean' ? parsed.autoFillOnline : DEFAULT_SETTINGS.autoFillOnline,
       syncToken: typeof parsed.syncToken === 'string' ? parsed.syncToken : DEFAULT_SETTINGS.syncToken,

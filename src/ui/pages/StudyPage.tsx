@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { listLibraries } from '../../db/libraries';
+import { setWordsHidden } from '../../db/library';
 import { progressMap, recordAnswer, setDifficult, undoAnswer } from '../../db/progress';
 import { buildSessionCards, shuffleArray, type StudyCard, type StudyMode, type StudyScope } from '../../session/buildSession';
 import {
@@ -13,9 +14,10 @@ import {
   type SavedStudySession,
 } from '../../session/activeSession';
 import { newId } from '../../model/id';
+import { loadSettings, saveSettings, type AppSettings } from '../../model/settings';
 import { wordLibraryId, type CardKey, type Progress, type ReviewResult } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
-import { stopSpeech } from '../../tts/speech';
+import { speakChinese, stopSpeech, unlockSpeech } from '../../tts/speech';
 
 type Phase = 'config' | 'session' | 'summary';
 
@@ -27,24 +29,28 @@ interface RoundAnswer {
 }
 
 /**
- * Widoki 5, 6, 7: konfiguracja sesji (z wyborem bibliotek!) → fiszka (z zapisem postępu sesji
- * po wyjściu z aplikacji oraz automatycznymi rundami powtórek) → podsumowanie.
+ * Widoki 5, 6, 7: konfiguracja sesji → ekran fiszek (wierne UI Quizleta z przesuwaniem,
+ * automatycznym dźwiękiem, szybkim ukrywaniem słowa i odtwarzaniem ▶) → podsumowanie.
  */
 export function StudyPage() {
   const [params] = useSearchParams();
-  const navigate = useNavigate();
   const autoStartMode = params.get('start') as StudyMode | null;
+  const preset = params.get('preset'); // np. newest, sprint, unmastered, struggling, chunk, mastered
   const resumeRequested = params.get('wznow') === '1';
   const initialBibParam = params.get('bib');
   const didAutoAction = useRef(false);
 
   const [phase, setPhase] = useState<Phase>('config');
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
   // Konfiguracja sesji
-  const [mode, setMode] = useState<StudyMode>(autoStartMode ?? 'both');
+  const [mode, setMode] = useState<StudyMode>(
+    (params.get('mode') as StudyMode | null) ?? autoStartMode ?? 'both',
+  );
   const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>(
-    initialBibParam ? [initialBibParam] : [],
-  ); // pusta lista = wszystkie biblioteki
+    initialBibParam && initialBibParam !== 'all' ? [initialBibParam] : [],
+  );
   const [scopeType, setScopeType] = useState<'all' | 'deck' | 'hsk' | 'topic' | 'difficult' | 'range'>(
     (params.get('zakres') as 'difficult' | 'deck' | null) ?? 'all',
   );
@@ -75,11 +81,20 @@ export function StudyPage() {
   const [configError, setConfigError] = useState('');
   const [savedSession, setSavedSession] = useState<SavedStudySession | null>(() => loadActiveSession());
 
+  // Toast po szybkim ukryciu słowa w trakcie sesji (z możliwością cofnięcia)
+  const [hideToast, setHideToast] = useState<{ wordId: string; hanzi: string } | null>(null);
+  const hideToastTimer = useRef<number | null>(null);
+
+  // Automatyczne odtwarzanie sesji (przycisk ▶ / ⏸ w prawym dolnym rogu jak w Quizlet)
+  const [autoAdvance, setAutoAdvance] = useState(false);
+  const autoAdvanceTimer = useRef<number | null>(null);
+
   // Gest przesuwania (swipe w lewo = Nie umiem, w prawo = Umiem)
   const [dragX, setDragX] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [flyOut, setFlyOut] = useState<'left' | 'right' | null>(null);
   const swipeTimer = useRef<number | null>(null);
+  const lastAutoSpokenId = useRef('');
   const pointerRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -107,6 +122,14 @@ export function StudyPage() {
     for (const w of library?.words ?? []) for (const t of w.topics) set.add(t);
     return [...set].sort((a, b) => a.localeCompare(b, 'pl'));
   }, [library]);
+
+  function updateSetting<K extends keyof AppSettings>(key: K, value: AppSettings[K]) {
+    setSettings((prev) => {
+      const next = { ...prev, [key]: value };
+      saveSettings(next);
+      return next;
+    });
+  }
 
   const resolveScope = useCallback((): StudyScope => {
     if (scopeType === 'deck') {
@@ -156,6 +179,8 @@ export function StudyPage() {
   }, []);
 
   const beginQueue = useCallback((cards: StudyCard[], freshSession: boolean) => {
+    lastAutoSpokenId.current = '';
+    setAutoAdvance(false);
     if (freshSession) {
       const sid = newId();
       const emptySet = new Set<CardKey>();
@@ -193,6 +218,7 @@ export function StudyPage() {
 
   const resumeSavedSession = useCallback((snap: SavedStudySession) => {
     if (!library) return;
+    unlockSpeech();
     const restoredQueue = resolveCardsFromKeys(snap.queueKeys, library.words, library.sentences);
     if (restoredQueue.length === 0) {
       clearActiveSession();
@@ -204,8 +230,6 @@ export function StudyPage() {
       resolveCardsFromKeys(snap.unknownOverallKeys, library.words, library.sentences).map((c) => [c.cardKey, c]),
     );
     const safeIdx = Math.max(0, Math.min(restoredQueue.length - 1, snap.index));
-    // Odtwarzamy też odpowiedzi „nie umiem” z bieżącej rundy przed wznowieniem,
-    // żeby runda powtórek nie zgubiła kart oznaczonych jako „nie umiem” przed zamknięciem aplikacji!
     const priorRoundUnknowns: RoundAnswer[] = resolveCardsFromKeys(
       snap.roundUnknownKeys,
       library.words,
@@ -225,6 +249,8 @@ export function StudyPage() {
       reviewId: -1,
     }));
 
+    lastAutoSpokenId.current = '';
+    setAutoAdvance(false);
     setSessionId(snap.sessionId);
     setRound(snap.round);
     setInitialQueue(restoredInitial.length > 0 ? restoredInitial : restoredQueue);
@@ -244,6 +270,7 @@ export function StudyPage() {
 
   const startSession = useCallback((overrideMode?: StudyMode, overrideLimit?: number | null) => {
     if (!library) return;
+    unlockSpeech();
     const scope = resolveScope();
     const effectiveLimit = overrideLimit !== undefined
       ? overrideLimit
@@ -269,6 +296,7 @@ export function StudyPage() {
     beginQueue(cards, true);
   }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, includeHidden, selectedLibraryIds, beginQueue]);
 
+  // Obsługa bezpośredniego startu z zakładki Tryby (?preset=...) oraz ?start=... / ?wznow=1
   useEffect(() => {
     if (!library || didAutoAction.current) return;
     if (resumeRequested) {
@@ -277,13 +305,70 @@ export function StudyPage() {
       if (snap) resumeSavedSession(snap);
       return;
     }
+    if (preset) {
+      didAutoAction.current = true;
+      const presetMode = (params.get('mode') as StudyMode | null) ?? 'both';
+      const bib = params.get('bib');
+      const libIds = bib && bib !== 'all' ? [bib] : undefined;
+      const count = Math.max(1, Number(params.get('count')) || 25);
+      const onlyNew = params.get('onlyNew') === '1';
+
+      let scope: StudyScope = { type: 'all' };
+      let effectiveLimit: number | null = null;
+      let effectiveOnlyNotMastered = onlyNew;
+      let effectiveShuffle = true;
+
+      if (preset === 'newest') {
+        scope = { type: 'newest', count };
+      } else if (preset === 'sprint') {
+        scope = { type: 'all' };
+        effectiveLimit = count;
+        effectiveOnlyNotMastered = true;
+      } else if (preset === 'unmastered') {
+        scope = { type: 'all' };
+        effectiveLimit = count;
+        effectiveOnlyNotMastered = true;
+        effectiveShuffle = false;
+      } else if (preset === 'struggling') {
+        scope = { type: 'struggling' };
+      } else if (preset === 'mastered') {
+        scope = { type: 'mastered' };
+        effectiveOnlyNotMastered = false;
+      } else if (preset === 'chunk') {
+        const start = Math.max(1, Number(params.get('start')) || 1);
+        const end = Math.max(start, Number(params.get('end')) || start + 24);
+        scope = { type: 'range', start, end };
+      }
+
+      const cards = buildSessionCards({
+        words: library.words,
+        sentences: library.sentences,
+        progress: library.pMap,
+        mode: presetMode,
+        scope,
+        shuffle: effectiveShuffle,
+        limit: effectiveLimit,
+        onlyNotMastered: effectiveOnlyNotMastered,
+        includeHidden: false,
+        libraryIds: libIds,
+      });
+
+      if (cards.length > 0) {
+        setConfigError('');
+        setLocalProgress(new Map(library.pMap));
+        beginQueue(cards, true);
+      } else {
+        setConfigError('Ten tryb nie ma obecnie żadnych pasujących fiszek (np. wszystko już opanowane lub brak ukrytych/trudnych).');
+      }
+      return;
+    }
     if (autoStartMode) {
       didAutoAction.current = true;
       if (library.words.length > 0) {
         startSession(autoStartMode);
       }
     }
-  }, [library, resumeRequested, autoStartMode, resumeSavedSession, startSession]);
+  }, [library, resumeRequested, preset, autoStartMode, params, resumeSavedSession, startSession, beginQueue]);
 
   useEffect(() => {
     document.body.classList.toggle('in-study-session', phase === 'session');
@@ -292,6 +377,51 @@ export function StudyPage() {
 
   const currentCard = queue[index];
   const currentProgress = currentCard ? localProgress.get(currentCard.cardKey) : undefined;
+  const currentTextToSpeak = currentCard
+    ? (currentCard.kind === 'sentence' && currentCard.sentence ? currentCard.sentence.hanzi : currentCard.word.hanzi)
+    : '';
+
+  // === AUTOMATYCZNY DŹWIĘK PRZY WYŚWIETLENIU NOWEJ FISZKI ===
+  useEffect(() => {
+    if (phase !== 'session' || !currentCard || !settings.ttsAutoPlay) return;
+    const token = `${sessionId}-${round}-${index}-${currentCard.cardKey}`;
+    if (lastAutoSpokenId.current === token) return;
+    lastAutoSpokenId.current = token;
+    const timer = window.setTimeout(() => {
+      speakChinese(currentTextToSpeak, { voiceURI: settings.ttsVoiceURI, rate: settings.ttsRate });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [phase, currentCard, currentTextToSpeak, sessionId, round, index, settings.ttsAutoPlay, settings.ttsVoiceURI, settings.ttsRate]);
+
+  // === TRYB AUTOMATYCZNEGO ODTWARZANIA (przycisk ▶ / ⏸ w prawym dolnym rogu jak w Quizlet) ===
+  useEffect(() => {
+    if (autoAdvanceTimer.current) {
+      window.clearTimeout(autoAdvanceTimer.current);
+      autoAdvanceTimer.current = null;
+    }
+    if (phase !== 'session' || !autoAdvance || !currentCard || optionsOpen) return;
+
+    if (!flipped) {
+      autoAdvanceTimer.current = window.setTimeout(() => {
+        setFlipped(true);
+      }, 2400);
+    } else {
+      autoAdvanceTimer.current = window.setTimeout(() => {
+        if (index + 1 < queue.length) {
+          setIndex((i) => i + 1);
+          setFlipped(false);
+        } else {
+          setAutoAdvance(false);
+        }
+      }, 2600);
+    }
+    return () => {
+      if (autoAdvanceTimer.current) {
+        window.clearTimeout(autoAdvanceTimer.current);
+        autoAdvanceTimer.current = null;
+      }
+    };
+  }, [phase, autoAdvance, flipped, index, queue.length, currentCard, optionsOpen]);
 
   const knownPillCount = masteredKeys.size;
   const unknownPillCount = roundAnswers.filter((a) => a.result === 'unknown').length;
@@ -406,6 +536,8 @@ export function StudyPage() {
   const handleUndo = useCallback(async () => {
     const last = roundAnswers[roundAnswers.length - 1];
     if (!last) return;
+    unlockSpeech();
+    setAutoAdvance(false);
     stopSpeech();
     if (last.reviewId >= 0) {
       await undoAnswer(db, last.previous, last.reviewId);
@@ -452,13 +584,82 @@ export function StudyPage() {
     persistSessionSnapshot, sessionId, round, initialQueue, queue, roundBanner, shuffle, autoRelapse,
   ]);
 
+  /** Natychmiast ukrywa bieżące słowo w bazie (trafia do Ukrytych) i usuwa je z bieżącej kolejki. */
+  const handleHideCurrentWord = useCallback(async () => {
+    if (!currentCard) return;
+    unlockSpeech();
+    setAutoAdvance(false);
+    stopSpeech();
+    const targetWordId = currentCard.wordId;
+    const targetHanzi = currentCard.word.hanzi;
+    await setWordsHidden(db, [targetWordId], true);
+
+    // Usuń ukryte słowo (i pozostałe jego karty w kolejce od bieżącej pozycji)
+    const before = queue.slice(0, index);
+    const after = queue.slice(index + 1).filter((c) => c.wordId !== targetWordId);
+    const nextQueue = [...before, ...after];
+    const nextInitial = initialQueue.filter((c) => c.wordId !== targetWordId);
+
+    setHideToast({ wordId: targetWordId, hanzi: targetHanzi });
+    if (hideToastTimer.current) window.clearTimeout(hideToastTimer.current);
+    hideToastTimer.current = window.setTimeout(() => setHideToast(null), 4000);
+
+    if (nextQueue.length === 0 || index >= nextQueue.length) {
+      const unknownFromThisRound = roundAnswers
+        .filter((a) => a.result === 'unknown' && a.card.wordId !== targetWordId)
+        .map((a) => a.card);
+      if (autoRelapse && unknownFromThisRound.length > 0) {
+        startRelapseRound(unknownFromThisRound, round + 1, {
+          mastered: masteredKeys,
+          unknownOverallKeys: [...unknownCardsOverall.keys()],
+          allAnswersCount,
+        });
+      } else {
+        clearActiveSession();
+        setSavedSession(null);
+        setQueue(nextQueue);
+        setInitialQueue(nextInitial);
+        setPhase('summary');
+      }
+      return;
+    }
+
+    setQueue(nextQueue);
+    setInitialQueue(nextInitial);
+    setFlipped(false);
+    persistSessionSnapshot({
+      sessionId,
+      round,
+      index,
+      initialQueue: nextInitial,
+      queue: nextQueue,
+      masteredKeys,
+      roundUnknownKeys: roundAnswers.filter((a) => a.result === 'unknown' && a.card.wordId !== targetWordId).map((a) => a.card.cardKey),
+      unknownOverallKeys: [...unknownCardsOverall.keys()],
+      allAnswersCount,
+      roundBanner,
+      shuffle,
+      autoRelapse,
+    });
+  }, [
+    currentCard, queue, index, initialQueue, roundAnswers, autoRelapse,
+    startRelapseRound, round, masteredKeys, unknownCardsOverall, allAnswersCount,
+    persistSessionSnapshot, sessionId, roundBanner, shuffle,
+  ]);
+
+  const handleUndoHide = useCallback(async () => {
+    if (!hideToast) return;
+    await setWordsHidden(db, [hideToast.wordId], false);
+    setHideToast(null);
+  }, [hideToast]);
+
   const handleShuffleRemaining = useCallback(() => {
     const remaining = queue.slice(index);
     if (remaining.length <= 1) return;
+    unlockSpeech();
     stopSpeech();
     const currentKey = remaining[0].cardKey;
     const shuffled = shuffleArray(remaining);
-    // Upewnij się, że po kliknięciu „Losuj” natychmiast pojawi się inna fiszka.
     if (shuffled[0].cardKey === currentKey) {
       const swapIdx = 1 + Math.floor(Math.random() * (shuffled.length - 1));
       [shuffled[0], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[0]];
@@ -487,6 +688,7 @@ export function StudyPage() {
 
   const handleToggleDifficult = useCallback(async () => {
     if (!currentCard) return;
+    unlockSpeech();
     const nextVal = !Boolean(localProgress.get(currentCard.cardKey)?.difficult);
     await setDifficult(db, currentCard.cardKey, nextVal);
     setLocalProgress((prev) => {
@@ -507,6 +709,8 @@ export function StudyPage() {
 
   const triggerAnimatedGrade = useCallback((result: ReviewResult) => {
     if (flyOut) return;
+    unlockSpeech();
+    setAutoAdvance(false);
     setIsDragging(false);
     setDragX(0);
     setFlyOut(result === 'known' ? 'right' : 'left');
@@ -520,12 +724,16 @@ export function StudyPage() {
   useEffect(() => {
     return () => {
       if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
+      if (hideToastTimer.current) window.clearTimeout(hideToastTimer.current);
+      if (autoAdvanceTimer.current) window.clearTimeout(autoAdvanceTimer.current);
     };
   }, []);
 
   function onCardPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    unlockSpeech();
     if (flyOut) return;
     if ((e.target as HTMLElement).closest('button, a')) return;
+    setAutoAdvance(false);
     pointerRef.current = {
       active: true,
       pointerId: e.pointerId,
@@ -587,18 +795,23 @@ export function StudyPage() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === 'Space') {
         e.preventDefault();
+        unlockSpeech();
         setFlipped((f) => !f);
-      } else if (flipped && (e.key === '1' || e.key === 'ArrowLeft')) {
+      } else if (e.key === '1' || e.key === 'ArrowLeft') {
         triggerAnimatedGrade('unknown');
-      } else if (flipped && (e.key === '2' || e.key === 'ArrowRight')) {
+      } else if (e.key === '2' || e.key === 'ArrowRight') {
         triggerAnimatedGrade('known');
+      } else if (e.key === 'r' || e.key === 'R') {
+        if (currentTextToSpeak) {
+          speakChinese(currentTextToSpeak, { voiceURI: settings.ttsVoiceURI, rate: settings.ttsRate });
+        }
       } else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
         void handleUndo();
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, flipped, triggerAnimatedGrade, handleUndo]);
+  }, [phase, triggerAnimatedGrade, handleUndo, currentTextToSpeak, settings.ttsVoiceURI, settings.ttsRate]);
 
   function toggleLibrarySelection(libId: string) {
     setSelectedLibraryIds((prev) =>
@@ -641,6 +854,16 @@ export function StudyPage() {
             </div>
           </div>
         )}
+
+        <div className="card muted-card">
+          <div className="deck-row">
+            <div className="grow">
+              <strong>Chcesz uczyć się mniejszymi porcjami?</strong>
+              <div className="small muted">Otwórz zakładkę Tryby — gotowe paczki po 15/25/50 słów, 100 najnowszych i szybki sprint.</div>
+            </div>
+            <Link className="btn primary small" to="/tryby">Otwórz Tryby →</Link>
+          </div>
+        </div>
 
         {library.words.length === 0 ? (
           <div className="card">
@@ -767,23 +990,64 @@ export function StudyPage() {
     );
   }
 
-  // === WIDOK 6: SESJA NAUKI ===
+  // === WIDOK 6: SESJA NAUKI (DOKŁADNE UI QUIZLETA) ===
   if (phase === 'session' && currentCard) {
     const isSentence = currentCard.kind === 'sentence' && currentCard.sentence;
-    const textToSpeak = isSentence ? currentCard.sentence!.hanzi : currentCard.word.hanzi;
+    const textToSpeak = currentTextToSpeak;
     const pct = queue.length ? Math.round(((index + 1) / queue.length) * 100) : 0;
+    const isStarred = Boolean(currentProgress?.difficult);
+
+    const cardTopTools = (
+      <div className="q-card-tools">
+        <SpeakButton
+          text={textToSpeak}
+          label=""
+          className="q-tool-btn"
+          title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+        />
+        <div className="q-card-tools-right">
+          <button
+            type="button"
+            className="q-tool-btn hide-card-btn"
+            aria-label="Ukryj to słowo (przenieś do ukrytych)"
+            title="Ukryj to słowo (przenieś od razu do ukrytych)"
+            onClick={(e) => { e.stopPropagation(); void handleHideCurrentWord(); }}
+          >
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`q-tool-btn star-btn ${isStarred ? 'active' : ''}`}
+            aria-label={isStarred ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+            title={isStarred ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+            onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+          >
+            <svg viewBox="0 0 24 24" width="22" height="22" fill={isStarred ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    );
 
     return (
       <section className="quizlet-study">
         <div className="q-topbar">
           <button
             type="button"
-            className="circle-btn"
+            className="q-circle-btn"
             aria-label="Zakończ sesję"
             title="Zapisz postęp i wyjdź do podsumowania"
-            onClick={() => { stopSpeech(); setPhase('summary'); }}
+            onClick={() => { setAutoAdvance(false); stopSpeech(); setPhase('summary'); }}
           >
-            ✕
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" aria-hidden="true">
+              <line x1="6" y1="6" x2="18" y2="18" />
+              <line x1="18" y1="6" x2="6" y2="18" />
+            </svg>
           </button>
           <div className="q-counter">
             {index + 1} / {queue.length}
@@ -791,22 +1055,21 @@ export function StudyPage() {
           </div>
           <button
             type="button"
-            className="circle-btn"
-            aria-label="Ustawienia"
-            title="Ustawienia"
-            onClick={() => { stopSpeech(); navigate('/ustawienia'); }}
+            className="q-circle-btn"
+            aria-label="Opcje fiszek"
+            title="Opcje (dźwięk, losowanie, przyciski)"
+            onClick={() => { unlockSpeech(); setOptionsOpen(true); }}
           >
-            ⚙
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
           </button>
         </div>
 
         <div className="q-progress-track" aria-hidden="true">
           <div className="q-progress-fill" style={{ width: `${pct}%` }} />
         </div>
-
-        {roundBanner && (
-          <div className="q-round-banner" role="status">{roundBanner}</div>
-        )}
 
         <div className="q-pills">
           <span
@@ -816,14 +1079,26 @@ export function StudyPage() {
           >
             {unknownPillCount}
           </span>
+          {roundBanner && (
+            <span className="q-round-pill" role="status">{roundBanner}</span>
+          )}
           <span
             key={`k-${knownPillCount}`}
             className={`q-pill green pill-pop ${dragX > 24 || flyOut === 'right' ? 'pill-glow' : ''}`}
-            title="Umiem w tej sesji (nie wrócą już)"
+            title="Umiem w tej sesji"
           >
             {knownPillCount}
           </span>
         </div>
+
+        {hideToast && (
+          <div className="q-hide-toast" role="status">
+            <span>Ukryto „<strong lang="zh-CN">{hideToast.hanzi}</strong>”</span>
+            <button type="button" className="link-btn" onClick={() => void handleUndoHide()}>
+              Cofnij
+            </button>
+          </div>
+        )}
 
         <div
           key={`${round}-${index}-${currentCard.cardKey}`}
@@ -866,109 +1141,70 @@ export function StudyPage() {
             onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
           >
             <div className="flip-inner">
-              {/* PRZÓD KARTY: wyłącznie chińskie znaki + audio + gwiazdka */}
+              {/* PRZÓD KARTY: czysty styl Quizleta — wyłącznie chińskie znaki + górne ikony */}
               <div className="q-card flip-face flip-front">
-                <div className="q-card-tools">
-                  <SpeakButton
-                    text={textToSpeak}
-                    label=""
-                    className="icon-btn"
-                    title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
-                  />
-                  <button
-                    type="button"
-                    className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
-                    aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
-                    title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
-                    onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
-                  >
-                    {currentProgress?.difficult ? '★' : '☆'}
-                  </button>
-                </div>
+                {cardTopTools}
                 <div className="q-card-center">
                   <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
                     {textToSpeak}
                   </div>
                 </div>
-                <div className="q-card-foot small muted">
-                  ← Nie umiem · {isSentence ? 'ZDANIE' : 'SŁOWO'} · Umiem →
-                </div>
               </div>
 
-              {/* TYŁ KARTY: bez hanzi — czysty pinyin i znaczenie */}
+              {/* TYŁ KARTY: bez hanzi, czysty układ Quizleta */}
               <div className="q-card flip-face flip-back">
-                <div className="q-card-tools">
-                  <SpeakButton
-                    text={textToSpeak}
-                    label=""
-                    className="icon-btn"
-                    title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
-                  />
-                  <button
-                    type="button"
-                    className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
-                    aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
-                    title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
-                    onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
-                  >
-                    {currentProgress?.difficult ? '★' : '☆'}
-                  </button>
-                </div>
+                {cardTopTools}
                 <div className="q-card-center">
                   <div className="q-back-only">
                     {isSentence ? (
                       <>
-                        <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                        <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
-                        {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
-                        <div className="q-linked" onClick={(e) => e.stopPropagation()}>
-                          <span className="small muted">
-                            Słowo: <strong className="pinyin">{currentCard.word.pinyin || '—'}</strong>
-                            {currentCard.word.meaningPl ? ` · ${currentCard.word.meaningPl}` : ''}
-                          </span>
-                          <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
+                        <div className="q-back-text">
+                          <span className="q-back-pinyin">{currentCard.sentence!.pinyin || '—'}</span>
+                          {' '}
+                          <span className="q-back-meaning">{currentCard.sentence!.translationPl || 'brak tłumaczenia'}</span>
                         </div>
+                        {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
                       </>
                     ) : (
                       <>
-                        <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                        <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
-                        {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
-                        {currentCard.word.topics.length > 0 && (
-                          <div className="q-topics">
-                            {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
-                          </div>
-                        )}
+                        <div className="q-back-text">
+                          <span className="q-back-pinyin">{currentCard.word.pinyin || '—'}</span>
+                          {' '}
+                          <span className="q-back-meaning">{currentCard.word.meaningPl || 'brak znaczenia'}</span>
+                          {currentCard.word.extraMeanings && (
+                            <>
+                              <span className="q-diamond" aria-hidden="true"> ♦ </span>
+                              <span className="q-back-meaning">{currentCard.word.extraMeanings.replace(/;\s*/g, ' ♦ ')}</span>
+                            </>
+                          )}
+                        </div>
                         {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
                       </>
                     )}
                   </div>
-                </div>
-                <div className="q-card-foot small muted">
-                  ← Nie umiem · {isSentence ? 'ZDANIE' : 'SŁOWO'} · Umiem →
                 </div>
               </div>
             </div>
           </div>
         </div>
 
+        {/* DOLNY PASEK: dokładny układ Quizleta (Cofnij po lewej, Play ▶ po prawej; opcjonalnie przyciski pośrodku) */}
         <div className="q-bottom">
           <button
             type="button"
-            className="icon-btn undo-btn"
+            className="q-bottom-icon"
             aria-label="Cofnij ostatnią ocenę"
             title="Cofnij ostatnią ocenę"
             disabled={roundAnswers.length === 0}
             onClick={() => void handleUndo()}
           >
-            ↩
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M9 14L4 9l5-5" />
+              <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+            </svg>
           </button>
 
-          {!flipped ? (
-            <button className="btn primary q-flip-btn" type="button" onClick={() => setFlipped(true)}>
-              Pokaż odpowiedź
-            </button>
-          ) : (
+          {settings.showStudyButtons && (
             <div className="q-grade-row">
               <button className="q-grade-btn orange" type="button" onClick={() => triggerAnimatedGrade('unknown')}>
                 Nie umiem
@@ -981,24 +1217,103 @@ export function StudyPage() {
 
           <button
             type="button"
-            className="icon-btn shuffle-btn"
-            aria-label="Wylosuj inną fiszkę teraz"
-            title="Wylosuj inną fiszkę teraz (przemieszaj pozostałe)"
-            disabled={queue.length - index <= 1}
-            onClick={handleShuffleRemaining}
+            className={`q-bottom-icon q-play-icon ${autoAdvance ? 'active' : ''}`}
+            aria-label={autoAdvance ? 'Zatrzymaj automatyczne odtwarzanie' : 'Włącz automatyczne odtwarzanie fiszek'}
+            title={autoAdvance ? 'Pauza (auto-odtwarzanie)' : 'Auto-odtwarzanie fiszek (czytanie + obrót)'}
+            onClick={() => {
+              unlockSpeech();
+              setAutoAdvance((prev) => {
+                const next = !prev;
+                if (next && currentTextToSpeak) {
+                  speakChinese(currentTextToSpeak, { voiceURI: settings.ttsVoiceURI, rate: settings.ttsRate });
+                } else {
+                  stopSpeech();
+                }
+                return next;
+              });
+            }}
           >
-            🔀
+            {autoAdvance ? (
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="4" width="4" height="16" rx="1" />
+                <rect x="14" y="4" width="4" height="16" rx="1" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+                <polygon points="7 4 20 12 7 20 7 4" />
+              </svg>
+            )}
           </button>
-
-          <Link
-            to={`/slowo/${currentCard.wordId}`}
-            className="icon-btn"
-            title="Zobacz szczegóły słowa"
-            aria-label="Zobacz szczegóły słowa"
-          >
-            ›
-          </Link>
         </div>
+
+        {/* Szybki panel opcji (ikona ⚙ w prawym górnym rogu) — bez przerywania sesji! */}
+        {optionsOpen && (
+          <div className="q-sheet-backdrop" onClick={() => setOptionsOpen(false)}>
+            <div className="q-sheet" role="dialog" aria-label="Opcje fiszek" onClick={(e) => e.stopPropagation()}>
+              <div className="q-sheet-head">
+                <strong>Opcje</strong>
+                <button type="button" className="q-tool-btn" aria-label="Zamknij" onClick={() => setOptionsOpen(false)}>✕</button>
+              </div>
+              <label className="q-sheet-toggle">
+                <span>Automatyczny dźwięk fiszki</span>
+                <input
+                  type="checkbox"
+                  checked={settings.ttsAutoPlay}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    updateSetting('ttsAutoPlay', next);
+                    if (next && currentTextToSpeak) {
+                      unlockSpeech();
+                      speakChinese(currentTextToSpeak, { voiceURI: settings.ttsVoiceURI, rate: settings.ttsRate });
+                    }
+                  }}
+                />
+              </label>
+              <label className="q-sheet-toggle">
+                <span>Pokaż przyciski „Nie umiem / Umiem”</span>
+                <input
+                  type="checkbox"
+                  checked={settings.showStudyButtons}
+                  onChange={(e) => updateSetting('showStudyButtons', e.target.checked)}
+                />
+              </label>
+              <label className="q-sheet-range">
+                <span className="small muted">Tempo wymowy: {settings.ttsRate.toFixed(2)}×</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={1.4}
+                  step={0.05}
+                  value={settings.ttsRate}
+                  onChange={(e) => updateSetting('ttsRate', Number(e.target.value))}
+                />
+              </label>
+              <div className="q-sheet-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={queue.length - index <= 1}
+                  onClick={() => { handleShuffleRemaining(); setOptionsOpen(false); }}
+                >
+                  🔀 Wylosuj inną fiszkę teraz
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => { void handleHideCurrentWord(); setOptionsOpen(false); }}
+                >
+                  🙈 Ukryj to słowo
+                </button>
+                <Link className="btn" to={`/slowo/${currentCard.wordId}`} onClick={() => stopSpeech()}>
+                  Szczegóły słowa
+                </Link>
+                <Link className="btn" to="/ustawienia" onClick={() => stopSpeech()}>
+                  Wszystkie ustawienia
+                </Link>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
     );
   }
@@ -1068,10 +1383,10 @@ export function StudyPage() {
             Powtórz całą sesję
           </button>
         )}
+        <Link className="btn primary" to="/tryby">Wybierz kolejny tryb / paczkę</Link>
         <button className="btn" type="button" onClick={() => { clearActiveSession(); setSavedSession(null); setPhase('config'); }}>
           Nowa sesja
         </button>
-        <Link className="btn" to="/statystyki">Statystyki</Link>
         <Link className="btn" to="/">Start</Link>
       </div>
     </section>

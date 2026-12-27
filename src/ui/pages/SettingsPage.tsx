@@ -209,6 +209,22 @@ export function SettingsPage() {
             {selectedVoice && !selectedVoice.isLocal && (
               <p className="notice warn small">Wybrany głos wymaga połączenia z internetem.</p>
             )}
+            <label className="chip-check">
+              <input
+                type="checkbox"
+                checked={settings.ttsAutoPlay}
+                onChange={(e) => updateSetting('ttsAutoPlay', e.target.checked)}
+              />
+              <span>Automatycznie odtwarzaj dźwięk po wyświetleniu fiszki</span>
+            </label>
+            <label className="chip-check">
+              <input
+                type="checkbox"
+                checked={settings.showStudyButtons}
+                onChange={(e) => updateSetting('showStudyButtons', e.target.checked)}
+              />
+              <span>Pokaż przyciski „Nie umiem / Umiem” pod kartą (domyślnie czyste przesuwanie jak w Quizlet)</span>
+            </label>
             <label>Tempo mowy: {settings.ttsRate.toFixed(2)}×
               <input
                 type="range"

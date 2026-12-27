@@ -8,6 +8,7 @@ import { LibraryPage } from './ui/pages/LibraryPage';
 import { WordDetailPage } from './ui/pages/WordDetailPage';
 import { WordEditPage } from './ui/pages/WordEditPage';
 import { StudyPage } from './ui/pages/StudyPage';
+import { ModesPage } from './ui/pages/ModesPage';
 import { DecksPage } from './ui/pages/DecksPage';
 import { StatsPage } from './ui/pages/StatsPage';
 import { ImportPage } from './ui/pages/ImportPage';
@@ -34,6 +35,7 @@ function AppLayout() {
         <NavLink to="/" className="brand">Fiszki 中文</NavLink>
         <nav aria-label="Nawigacja główna">
           <NavLink to="/" end>Start</NavLink>
+          <NavLink to="/tryby">Tryby</NavLink>
           <NavLink to="/nauka">Nauka</NavLink>
           <NavLink to="/biblioteka">Biblioteka</NavLink>
           <NavLink to="/zestawy">Zestawy</NavLink>
@@ -45,6 +47,7 @@ function AppLayout() {
       <main className="container">
         <Routes>
           <Route path="/" element={<HomePage />} />
+          <Route path="/tryby" element={<ModesPage />} />
           <Route path="/nauka" element={<StudyPage />} />
           <Route path="/biblioteka" element={<LibraryPage />} />
           <Route path="/slowo/nowe" element={<WordEditPage />} />

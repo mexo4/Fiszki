@@ -112,4 +112,23 @@ describe('buildSessionCards', () => {
     const both = buildSessionCards({ words: libWords, sentences: [], progress: emptyProgress, mode: 'words', scope: { type: 'all' }, libraryIds: ['private', 'anki'] });
     expect(both).toHaveLength(2);
   });
+
+  it('obsługuje nowe zakresy dla zakładki Tryby: newest (najnowsze), struggling (ratunkowy) i mastered (powtórka)', () => {
+    const progress = new Map<CardKey, Progress>([
+      [wordKey('w1'), { cardKey: wordKey('w1'), kind: 'word', knownCount: 3, unknownCount: 0, streak: 3, lastReviewedAt: 1, difficult: false }],
+      [wordKey('w2'), { cardKey: wordKey('w2'), kind: 'word', knownCount: 0, unknownCount: 2, streak: 0, lastReviewedAt: 2, difficult: false }],
+    ]);
+
+    // Najnowsze 2 (w3 createdAt=3, w2 createdAt=2)
+    const newest2 = buildSessionCards({ words, sentences: [], progress, mode: 'words', scope: { type: 'newest', count: 2 }, shuffle: false });
+    expect(newest2.map((c) => c.wordId)).toEqual(['w3', 'w2']);
+
+    // Ratunkowy: w2 (ma unknownCount > 0)
+    const rescue = buildSessionCards({ words, sentences: [], progress, mode: 'words', scope: { type: 'struggling' } });
+    expect(rescue.map((c) => c.wordId)).toEqual(['w2']);
+
+    // Powtórka opanowanych: w1 (streak >= 3)
+    const mastered = buildSessionCards({ words, sentences: [], progress, mode: 'words', scope: { type: 'mastered' } });
+    expect(mastered.map((c) => c.wordId)).toEqual(['w1']);
+  });
 });

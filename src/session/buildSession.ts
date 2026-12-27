@@ -19,6 +19,9 @@ export type StudyScope =
   | { type: 'hsk'; level: number | null } // null = bez przypisanego HSK
   | { type: 'topic'; topic: string }
   | { type: 'difficult' }
+  | { type: 'struggling' } // trudne ★ lub takie, na które były odpowiedzi „Nie umiem”
+  | { type: 'mastered' } // szybka powtórka już opanowanych fiszek
+  | { type: 'newest'; count: number } // N najnowszych dodanych słów (i ich zdań)
   | { type: 'range'; start: number; end: number }; // 1-indeksowane, wg kolejności dodania
 
 export interface StudyCard {
@@ -57,6 +60,8 @@ function filterWordsByScope(words: Word[], scope: StudyScope): Word[] {
   switch (scope.type) {
     case 'all':
     case 'difficult':
+    case 'struggling':
+    case 'mastered':
       return words;
     case 'deck': {
       const allowed = new Set(scope.wordIds);
@@ -66,6 +71,10 @@ function filterWordsByScope(words: Word[], scope: StudyScope): Word[] {
       return words.filter((w) => w.hskLevel === scope.level);
     case 'topic':
       return words.filter((w) => w.topics.includes(scope.topic));
+    case 'newest': {
+      const sorted = [...words].sort((a, b) => b.createdAt - a.createdAt);
+      return sorted.slice(0, Math.max(1, scope.count));
+    }
     case 'range': {
       const sorted = [...words].sort((a, b) => a.createdAt - b.createdAt);
       const from = Math.max(0, scope.start - 1);
@@ -119,7 +128,12 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
   const keepCard = (cardKey: CardKey): boolean => {
     const p = progress.get(cardKey);
     if (scope.type === 'difficult' && !p?.difficult) return false;
-    if (onlyNotMastered && masteryOf(p) === 'mastered') return false;
+    if (scope.type === 'struggling') {
+      const isStruggling = Boolean(p?.difficult) || masteryOf(p) === 'struggling' || (p?.unknownCount ?? 0) > 0;
+      if (!isStruggling) return false;
+    }
+    if (scope.type === 'mastered' && masteryOf(p) !== 'mastered') return false;
+    if (onlyNotMastered && scope.type !== 'mastered' && masteryOf(p) === 'mastered') return false;
     return true;
   };
 
