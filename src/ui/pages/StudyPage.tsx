@@ -1390,7 +1390,7 @@ export function StudyPage() {
   const acc = totalReviews ? Math.round((allAnswersCount.known / totalReviews) * 100) : 0;
 
   return (
-    <section>
+    <section className="summary-page">
       <h1>{remainingUnknown.length === 0 && initialQueue.length > 0 && totalReviews > 0 ? 'Wszystko opanowane!' : 'Podsumowanie sesji'}</h1>
       <div className="stat-row">
         <div className="stat"><strong>{round}</strong><span>rund</span></div>
@@ -1439,17 +1439,17 @@ export function StudyPage() {
         </div>
       )}
 
-      <div className="actions">
+      <div className="summary-actions">
+        <Link className="btn primary full" to="/tryby">Wybierz kolejny tryb / paczkę</Link>
         {initialQueue.length > 0 && (
           <button
-            className="btn"
+            className="btn full"
             type="button"
             onClick={() => beginQueue(shuffle ? shuffleArray(initialQueue) : initialQueue, true)}
           >
             Powtórz całą sesję
           </button>
         )}
-        <Link className="btn primary" to="/tryby">Wybierz kolejny tryb / paczkę</Link>
         <button className="btn" type="button" onClick={() => { clearActiveSession(); setSavedSession(null); setPhase('config'); }}>
           Nowa sesja
         </button>
