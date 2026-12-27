@@ -333,3 +333,116 @@ body.in-study-session .container { max-width: 560px; padding: 0.75rem 1rem 1.5re
   .q-pill.orange { border-left: 1.5px solid var(--orange-border); border-radius: 999px; }
   .q-pill.green { border-right: 1.5px solid var(--green-border); border-radius: 999px; }
 }
+
+/* === PŁYNNE ANIMACJE (GPU: tylko transform i opacity) === */
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+main > section {
+  animation: pageEnter 0.28s var(--ease-spring) both;
+}
+
+.btn, .mode-card, .circle-btn, .icon-btn, .q-grade-btn, .chip-btn {
+  transition: transform 0.14s var(--ease-spring), background 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease;
+}
+.btn:active:not(:disabled),
+.mode-card:active,
+.circle-btn:active,
+.icon-btn:active:not(:disabled),
+.q-grade-btn:active,
+.chip-btn:active {
+  transform: scale(0.96);
+}
+.mode-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26);
+}
+.dot {
+  transition: transform 0.2s var(--ease-spring), background 0.2s ease, width 0.2s var(--ease-spring);
+}
+.q-progress-fill {
+  transition: width 0.38s var(--ease-spring);
+}
+.star-btn.active {
+  animation: starPop 0.34s var(--ease-spring);
+}
+.pill-pop {
+  animation: pillPop 0.28s var(--ease-spring);
+}
+.bulk-bar {
+  animation: slideDown 0.22s var(--ease-spring) both;
+}
+
+/* Prawdziwe obracanie karty 3D */
+.preview-scene, .q-scene {
+  perspective: 1200px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.preview-scene {
+  min-height: 224px;
+  animation: cardEnter 0.3s var(--ease-spring) both;
+}
+.q-scene {
+  flex: 1;
+  display: flex;
+  min-height: 410px;
+}
+.q-scene.card-enter {
+  animation: cardEnter 0.32s var(--ease-spring) both;
+}
+.flip-inner {
+  position: relative;
+  width: 100%;
+  display: grid;
+  transform-style: preserve-3d;
+  transition: transform 0.52s var(--ease-spring);
+}
+.is-flipped > .flip-inner {
+  transform: rotateY(180deg);
+}
+.flip-face {
+  grid-area: 1 / 1;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+.flip-back {
+  transform: rotateY(180deg);
+  border-color: var(--accent-soft);
+}
+.small-hanzi {
+  font-size: 2.2rem !important;
+  opacity: 0.78;
+}
+
+@keyframes pageEnter {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes cardEnter {
+  from { opacity: 0; transform: translateX(26px) scale(0.97); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes pillPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.22); }
+  100% { transform: scale(1); }
+}
+@keyframes starPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.38) rotate(-12deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+@keyframes slideDown {
+  from { opacity: 0; transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

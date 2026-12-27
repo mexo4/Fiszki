@@ -1,0 +1,18 @@
+{
+  "name": "Fiszki 中文",
+  "short_name": "Fiszki 中文",
+  "description": "Nauka chińskich słów i powiązanych zdań z fiszek",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0a092d",
+  "theme_color": "#0a092d",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

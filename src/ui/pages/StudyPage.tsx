@@ -415,71 +415,102 @@ export function StudyPage() {
         )}
 
         <div className="q-pills">
-          <span className="q-pill orange" title="Nie umiem w tej rundzie">{unknownPillCount}</span>
-          <span className="q-pill green" title="Umiem w tej sesji (nie wrócą już)">{knownPillCount}</span>
+          <span key={`u-${unknownPillCount}`} className="q-pill orange pill-pop" title="Nie umiem w tej rundzie">{unknownPillCount}</span>
+          <span key={`k-${knownPillCount}`} className="q-pill green pill-pop" title="Umiem w tej sesji (nie wrócą już)">{knownPillCount}</span>
         </div>
 
         <div
-          className={`q-card ${flipped ? 'flipped' : ''}`}
+          key={`${round}-${index}-${currentCard.cardKey}`}
+          className={`q-scene card-enter ${flipped ? 'is-flipped' : ''}`}
           role="button"
           tabIndex={0}
           aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
-          onClick={() => { if (!flipped) setFlipped(true); }}
-          onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && !flipped) { e.preventDefault(); setFlipped(true); } }}
+          onClick={() => setFlipped((f) => !f)}
+          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
         >
-          <div className="q-card-tools">
-            <SpeakButton
-              text={textToSpeak}
-              label=""
-              className="icon-btn"
-              title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
-            />
-            <button
-              type="button"
-              className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
-              aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
-              title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
-              onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
-            >
-              {currentProgress?.difficult ? '★' : '☆'}
-            </button>
-          </div>
-
-          <div className="q-card-center">
-            <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
-              {textToSpeak}
+          <div className="flip-inner">
+            {/* PRZÓD KARTY */}
+            <div className="q-card flip-face flip-front">
+              <div className="q-card-tools">
+                <SpeakButton
+                  text={textToSpeak}
+                  label=""
+                  className="icon-btn"
+                  title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+                />
+                <button
+                  type="button"
+                  className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
+                  aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+                  title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+                  onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+                >
+                  {currentProgress?.difficult ? '★' : '☆'}
+                </button>
+              </div>
+              <div className="q-card-center">
+                <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
+                  {textToSpeak}
+                </div>
+              </div>
+              <div className="q-card-foot small muted">
+                {isSentence ? 'ZDANIE' : 'SŁOWO'}
+              </div>
             </div>
 
-            {flipped && (
-              <div className="q-back">
-                {isSentence ? (
-                  <>
-                    <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                    <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
-                    {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
-                    <div className="q-linked">
-                      <span className="small muted">Słowo: <strong lang="zh-CN">{currentCard.word.hanzi}</strong> ({currentCard.word.pinyin}) — {currentCard.word.meaningPl}</span>
-                      <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                    <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
-                    {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
-                    {currentCard.word.topics.length > 0 && (
-                      <div className="q-topics">
-                        {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
-                      </div>
-                    )}
-                    {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
-                  </>
-                )}
+            {/* TYŁ KARTY */}
+            <div className="q-card flip-face flip-back">
+              <div className="q-card-tools">
+                <SpeakButton
+                  text={textToSpeak}
+                  label=""
+                  className="icon-btn"
+                  title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+                />
+                <button
+                  type="button"
+                  className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
+                  aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+                  title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+                  onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+                >
+                  {currentProgress?.difficult ? '★' : '☆'}
+                </button>
               </div>
-            )}
-          </div>
-          <div className="q-card-foot small muted">
-            {isSentence ? 'ZDANIE' : 'SŁOWO'}
+              <div className="q-card-center">
+                <div className={isSentence ? 'q-sent small-hanzi' : 'q-word small-hanzi'} lang="zh-CN">
+                  {textToSpeak}
+                </div>
+                <div className="q-back">
+                  {isSentence ? (
+                    <>
+                      <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                      <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
+                      {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
+                      <div className="q-linked" onClick={(e) => e.stopPropagation()}>
+                        <span className="small muted">Słowo: <strong lang="zh-CN">{currentCard.word.hanzi}</strong> ({currentCard.word.pinyin}) — {currentCard.word.meaningPl}</span>
+                        <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                      <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
+                      {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
+                      {currentCard.word.topics.length > 0 && (
+                        <div className="q-topics">
+                          {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
+                        </div>
+                      )}
+                      {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="q-card-foot small muted">
+                {isSentence ? 'ZDANIE' : 'SŁOWO'}
+              </div>
+            </div>
           </div>
         </div>
 

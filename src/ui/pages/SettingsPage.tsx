@@ -1,14 +1,16 @@
 import { useEffect, useState, type ChangeEvent } from 'react';
 import { db } from '../../db/database';
 import { clearAllData, downloadJson, exportBackup, restoreBackup, validateBackup } from '../../db/backup';
+import { shareBackupFile, syncWithGist } from '../../db/sync';
 import { loadSettings, saveSettings, type AppSettings } from '../../model/settings';
 import { getChineseVoices, isSpeechSupported, speakChinese, type ChineseVoice } from '../../tts/speech';
 
-/** Widok 10: ustawienia wymowy (TTS), automatycznego uzupełniania, kopia zapasowa i strefa zagrożenia. */
+/** Widok 10: ustawienia wymowy (TTS), auto-uzupełniania, synchronizacja komputer ↔ telefon, kopia zapasowa. */
 export function SettingsPage() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [voices, setVoices] = useState<ChineseVoice[]>([]);
   const [status, setStatus] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
   const [clearConfirm, setClearConfirm] = useState('');
 
   useEffect(() => {
@@ -26,6 +28,37 @@ export function SettingsPage() {
     const next = { ...settings, [key]: value };
     setSettings(next);
     saveSettings(next);
+  }
+
+  async function handleSyncNow() {
+    setSyncBusy(true);
+    setStatus('Synchronizowanie z prywatnym GitHub Gist…');
+    try {
+      const res = await syncWithGist(db, settings.syncToken, settings.syncGistId);
+      const next: AppSettings = { ...settings, syncGistId: res.gistId, lastSyncedAt: res.syncedAt };
+      setSettings(next);
+      saveSettings(next);
+      setStatus(`Zsynchronizowano (${res.words} słów, ${res.sentences} zdań, ${res.decks} zestawów). ID Gista zapisane.`);
+    } catch (err) {
+      setStatus(`Błąd synchronizacji: ${(err as Error).message}`);
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  async function handleCopyGistId() {
+    if (!settings.syncGistId) return;
+    await navigator.clipboard?.writeText(settings.syncGistId);
+    setStatus('Skopiowano ID Gista — wklej je na telefonie razem z tokenem.');
+  }
+
+  async function handleShare() {
+    try {
+      const res = await shareBackupFile(db);
+      setStatus(res === 'shared' ? 'Udostępniono kopię zapasową.' : 'Pobrano plik kopii zapasowej.');
+    } catch {
+      // anulowano okno udostępniania
+    }
   }
 
   async function handleExport() {
@@ -67,6 +100,64 @@ export function SettingsPage() {
       {status && <p className="notice" role="status">{status}</p>}
 
       <div className="card form">
+        <h2>Synchronizacja (komputer ↔ telefon)</h2>
+        <p className="muted small">
+          Darmowa, prywatna synchronizacja przez <strong>sekretny GitHub Gist</strong> (bez własnego serwera).
+          Wklej token GitHub z uprawnieniem wyłącznie <code>gist</code>. Przy pierwszym kliknięciu aplikacja utworzy prywatny Gist i poda jego ID — wpisz ten sam token i ID na telefonie.
+        </p>
+        <label>Token GitHub (zakres: gist)
+          <input
+            type="password"
+            placeholder="ghp_..."
+            value={settings.syncToken}
+            onChange={(e) => updateSetting('syncToken', e.target.value)}
+            autoComplete="off"
+          />
+        </label>
+        <label>ID Gista (zostaw puste, żeby utworzyć nowy)
+          <div className="input-with-action">
+            <input
+              className="grow"
+              placeholder="automatycznie po pierwszej synchronizacji"
+              value={settings.syncGistId}
+              onChange={(e) => updateSetting('syncGistId', e.target.value)}
+            />
+            {settings.syncGistId && (
+              <button className="btn small" type="button" onClick={() => void handleCopyGistId()}>
+                Kopiuj ID
+              </button>
+            )}
+          </div>
+        </label>
+        <label className="chip-check">
+          <input
+            type="checkbox"
+            checked={settings.syncAuto}
+            onChange={(e) => updateSetting('syncAuto', e.target.checked)}
+          />
+          <span>Synchronizuj automatycznie przy otwarciu aplikacji</span>
+        </label>
+        {settings.lastSyncedAt && (
+          <p className="small muted">
+            Ostatnia synchronizacja: {new Date(settings.lastSyncedAt).toLocaleString('pl-PL')}
+          </p>
+        )}
+        <div className="actions">
+          <button
+            className="btn primary"
+            type="button"
+            disabled={syncBusy || !settings.syncToken.trim()}
+            onClick={() => void handleSyncNow()}
+          >
+            {syncBusy ? 'Synchronizuję…' : 'Synchronizuj teraz'}
+          </button>
+          <button className="btn" type="button" onClick={() => void handleShare()}>
+            Udostępnij plik na telefon
+          </button>
+        </div>
+      </div>
+
+      <div className="card form">
         <h2>Automatyczne uzupełnianie po wpisaniu hanzi</h2>
         <label className="chip-check">
           <input
@@ -74,7 +165,7 @@ export function SettingsPage() {
             checked={settings.autoFillOffline}
             onChange={(e) => updateSetting('autoFillOffline', e.target.checked)}
           />
-          <span>Pinyin i poziom HSK (offline, słownik 11 470 haseł)</span>
+          <span>Pinyin, poziom HSK i tematy (offline, słownik 11 470 haseł)</span>
         </label>
         <label className="chip-check">
           <input
@@ -129,7 +220,7 @@ export function SettingsPage() {
                   if (!r.ok) setStatus(r.error ?? 'Błąd TTS.');
                 }}
               >
-                🔊 Testuj wymowę
+                Testuj wymowę
               </button>
             </div>
           </>
@@ -139,7 +230,7 @@ export function SettingsPage() {
       <div className="card form">
         <h2>Kopia zapasowa (JSON)</h2>
         <p className="muted small">
-          Dane są przechowywane lokalnie w tej przeglądarce. Regularnie zapisuj kopię zapasową, żeby ich nie utracić.
+          Dane są przechowywane lokalnie w tej przeglądarce. Token synchronizacji nie jest zapisywany w pliku kopii.
         </p>
         <div className="actions">
           <button className="btn primary" type="button" onClick={() => void handleExport()}>

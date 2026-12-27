@@ -1,13 +1,18 @@
 /**
  * USTAWIENIA APLIKACJI (zapisywane w localStorage).
- * Osobno od bazy fiszek, bo to preferencje tego konkretnego urządzenia.
+ * Osobno od bazy fiszek, bo to preferencje tego konkretnego urządzenia
+ * (np. token synchronizacji nigdy nie trafia do eksportu kopii zapasowej!).
  */
 
 export interface AppSettings {
-  ttsVoiceURI: string; // pusty = automatyczny wybór głosu zh-CN
-  ttsRate: number; // 0.5 – 1.5
-  autoFillOffline: boolean; // pinyin + HSK + słownik HSK po wpisaniu hanzi
-  autoFillOnline: boolean; // tłumaczenie na polski przez MyMemory (wymaga internetu)
+  ttsVoiceURI: string;
+  ttsRate: number;
+  autoFillOffline: boolean;
+  autoFillOnline: boolean;
+  syncToken: string; // opcjonalny token GitHub z uprawnieniem `gist` (tylko lokalnie!)
+  syncGistId: string; // ID prywatnego Gista używanego do synchronizacji
+  syncAuto: boolean; // czy synchronizować automatycznie przy otwarciu aplikacji
+  lastSyncedAt: string | null;
 }
 
 const STORAGE_KEY = 'fiszki-chinski:settings';
@@ -17,6 +22,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ttsRate: 0.9,
   autoFillOffline: true,
   autoFillOnline: true,
+  syncToken: '',
+  syncGistId: '',
+  syncAuto: true,
+  lastSyncedAt: null,
 };
 
 export function loadSettings(): AppSettings {
@@ -31,6 +40,10 @@ export function loadSettings(): AppSettings {
         : DEFAULT_SETTINGS.ttsRate,
       autoFillOffline: typeof parsed.autoFillOffline === 'boolean' ? parsed.autoFillOffline : DEFAULT_SETTINGS.autoFillOffline,
       autoFillOnline: typeof parsed.autoFillOnline === 'boolean' ? parsed.autoFillOnline : DEFAULT_SETTINGS.autoFillOnline,
+      syncToken: typeof parsed.syncToken === 'string' ? parsed.syncToken : DEFAULT_SETTINGS.syncToken,
+      syncGistId: typeof parsed.syncGistId === 'string' ? parsed.syncGistId : DEFAULT_SETTINGS.syncGistId,
+      syncAuto: typeof parsed.syncAuto === 'boolean' ? parsed.syncAuto : DEFAULT_SETTINGS.syncAuto,
+      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

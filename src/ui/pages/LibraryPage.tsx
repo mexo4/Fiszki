@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
+import { clearAllData } from '../../db/backup';
 import {
   deleteSentence,
   deleteSentencesBulk,
@@ -157,19 +158,39 @@ export function LibraryPage() {
     setSelectMode(false);
   }
 
+  async function handleDeleteAllLibrary() {
+    const totalWords = words.length;
+    const totalSents = sentences.length;
+    if (totalWords === 0 && totalSents === 0) return;
+    if (!window.confirm(`Usunąć WSZYSTKIE fiszki z biblioteki (${totalWords} słów i ${totalSents} zdań)? Tego nie da się cofnąć.`)) return;
+    await clearAllData(db);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  }
+
   return (
     <section>
       <div className="section-head">
         <h1>Biblioteka</h1>
         <div className="actions tight">
           {words.length > 0 && (
-            <button
-              type="button"
-              className={`btn small ${selectMode ? 'primary' : ''}`}
-              onClick={toggleSelectMode}
-            >
-              {selectMode ? 'Anuluj zaznaczanie' : 'Zaznacz'}
-            </button>
+            <>
+              <button
+                type="button"
+                className={`btn small ${selectMode ? 'primary' : ''}`}
+                onClick={toggleSelectMode}
+              >
+                {selectMode ? 'Anuluj' : 'Zaznacz'}
+              </button>
+              <button
+                type="button"
+                className="btn small danger"
+                onClick={() => void handleDeleteAllLibrary()}
+                title="Usuwa całą bibliotekę w jednej transakcji"
+              >
+                Usuń wszystkie ({words.length})
+              </button>
+            </>
           )}
           <Link className="btn primary small" to="/slowo/nowe">+ Słowo</Link>
         </div>

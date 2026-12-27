@@ -58,41 +58,63 @@ export function HomePage() {
       {previewWord ? (
         <div className="preview-section">
           <div
-            className="preview-card"
+            key={previewWord.id}
+            className={`preview-scene ${previewFlipped ? 'is-flipped' : ''}`}
             role="button"
             tabIndex={0}
             aria-label="Podgląd fiszki — kliknij, aby odwrócić"
             onClick={() => setPreviewFlipped((f) => !f)}
             onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPreviewFlipped((f) => !f); } }}
           >
-            <div className="preview-card-top">
-              <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
-              <Link
-                to="/nauka?start=both"
-                className="icon-btn"
-                title="Ucz się na pełnym ekranie"
-                aria-label="Ucz się na pełnym ekranie"
-                onClick={(e) => e.stopPropagation()}
-              >
-                ⛶
-              </Link>
-            </div>
-            <div className="preview-card-body">
-              {!previewFlipped ? (
-                <div className="preview-hanzi" lang="zh-CN">{previewWord.hanzi}</div>
-              ) : (
-                <>
+            <div className="flip-inner">
+              <div className="preview-card flip-face flip-front">
+                <div className="preview-card-top">
+                  <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
+                  <Link
+                    to="/nauka?start=both"
+                    className="icon-btn"
+                    title="Ucz się na pełnym ekranie"
+                    aria-label="Ucz się na pełnym ekranie"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    ⛶
+                  </Link>
+                </div>
+                <div className="preview-card-body">
+                  <div className="preview-hanzi" lang="zh-CN">{previewWord.hanzi}</div>
+                </div>
+                {previewList.length > 1 && (
+                  <div className="preview-arrows" onClick={(e) => e.stopPropagation()}>
+                    <button type="button" className="icon-btn sm" aria-label="Poprzednie słowo" onClick={() => movePreview(-1)}>‹</button>
+                    <button type="button" className="icon-btn sm" aria-label="Następne słowo" onClick={() => movePreview(1)}>›</button>
+                  </div>
+                )}
+              </div>
+              <div className="preview-card flip-face flip-back">
+                <div className="preview-card-top">
+                  <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
+                  <Link
+                    to="/nauka?start=both"
+                    className="icon-btn"
+                    title="Ucz się na pełnym ekranie"
+                    aria-label="Ucz się na pełnym ekranie"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    ⛶
+                  </Link>
+                </div>
+                <div className="preview-card-body">
                   <div className="pinyin big">{previewWord.pinyin || '—'}</div>
                   <div className="preview-meaning">{previewWord.meaningPl || '—'}</div>
-                </>
-              )}
-            </div>
-            {previewList.length > 1 && (
-              <div className="preview-arrows" onClick={(e) => e.stopPropagation()}>
-                <button type="button" className="icon-btn sm" aria-label="Poprzednie słowo" onClick={() => movePreview(-1)}>‹</button>
-                <button type="button" className="icon-btn sm" aria-label="Następne słowo" onClick={() => movePreview(1)}>›</button>
+                </div>
+                {previewList.length > 1 && (
+                  <div className="preview-arrows" onClick={(e) => e.stopPropagation()}>
+                    <button type="button" className="icon-btn sm" aria-label="Poprzednie słowo" onClick={() => movePreview(-1)}>‹</button>
+                    <button type="button" className="icon-btn sm" aria-label="Następne słowo" onClick={() => movePreview(1)}>›</button>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
           {previewList.length > 1 && (
             <div className="dots" aria-hidden="true">

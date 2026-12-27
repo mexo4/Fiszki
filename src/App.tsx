@@ -1,4 +1,8 @@
-import { HashRouter, Link, NavLink, Route, Routes, useLocation } from 'react-router';
+import { useEffect } from 'react';
+import { HashRouter, Link, NavLink, Route, Routes } from 'react-router';
+import { db } from './db/database';
+import { syncWithGist } from './db/sync';
+import { loadSettings, saveSettings } from './model/settings';
 import { HomePage } from './ui/pages/HomePage';
 import { LibraryPage } from './ui/pages/LibraryPage';
 import { WordDetailPage } from './ui/pages/WordDetailPage';
@@ -10,27 +14,35 @@ import { ImportPage } from './ui/pages/ImportPage';
 import { SettingsPage } from './ui/pages/SettingsPage';
 
 function AppLayout() {
-  const { pathname, search } = useLocation();
-  // Na ekranie aktywnej sesji „Fiszki” (/?start=...) ukrywamy główną nawigację, żeby nie rozpraszała.
-  const isFullscreenStudy = pathname === '/nauka' && search.includes('start=');
+  // Cicha auto-synchronizacja w tle przy uruchomieniu aplikacji (jeśli skonfigurowana).
+  useEffect(() => {
+    const s = loadSettings();
+    if (!s.syncAuto || !s.syncToken.trim() || !s.syncGistId.trim() || !navigator.onLine) return;
+    void syncWithGist(db, s.syncToken, s.syncGistId)
+      .then((res) => {
+        const latest = loadSettings();
+        saveSettings({ ...latest, syncGistId: res.gistId, lastSyncedAt: res.syncedAt });
+      })
+      .catch(() => {
+        // Offline / błąd sieci nie blokuje lokalnego działania aplikacji.
+      });
+  }, []);
 
   return (
     <>
-      {!isFullscreenStudy && (
-        <header className="topbar">
-          <NavLink to="/" className="brand">Fiszki 中文</NavLink>
-          <nav aria-label="Nawigacja główna">
-            <NavLink to="/" end>Start</NavLink>
-            <NavLink to="/nauka">Nauka</NavLink>
-            <NavLink to="/biblioteka">Biblioteka</NavLink>
-            <NavLink to="/zestawy">Zestawy</NavLink>
-            <NavLink to="/statystyki">Statystyki</NavLink>
-            <NavLink to="/import">Import</NavLink>
-            <NavLink to="/ustawienia">Ustawienia</NavLink>
-          </nav>
-        </header>
-      )}
-      <main className={isFullscreenStudy ? 'container study-container' : 'container'}>
+      <header className="topbar">
+        <NavLink to="/" className="brand">Fiszki 中文</NavLink>
+        <nav aria-label="Nawigacja główna">
+          <NavLink to="/" end>Start</NavLink>
+          <NavLink to="/nauka">Nauka</NavLink>
+          <NavLink to="/biblioteka">Biblioteka</NavLink>
+          <NavLink to="/zestawy">Zestawy</NavLink>
+          <NavLink to="/statystyki">Statystyki</NavLink>
+          <NavLink to="/import">Import</NavLink>
+          <NavLink to="/ustawienia">Ustawienia</NavLink>
+        </nav>
+      </header>
+      <main className="container">
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/nauka" element={<StudyPage />} />
