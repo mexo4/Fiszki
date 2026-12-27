@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { progressMap, recordAnswer, setDifficult, undoAnswer } from '../../db/progress';
-import { buildSessionCards, type StudyCard, type StudyMode, type StudyScope } from '../../session/buildSession';
+import { buildSessionCards, shuffleArray, type StudyCard, type StudyMode, type StudyScope } from '../../session/buildSession';
 import { newId } from '../../model/id';
 import type { CardKey, Progress, ReviewResult } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
@@ -11,7 +11,7 @@ import { stopSpeech } from '../../tts/speech';
 
 type Phase = 'config' | 'session' | 'summary';
 
-interface SessionAnswer {
+interface RoundAnswer {
   card: StudyCard;
   result: ReviewResult;
   previous: Progress;
@@ -19,8 +19,12 @@ interface SessionAnswer {
 }
 
 /**
- * Widoki 5, 6, 7: konfiguracja sesji → fiszka (ciemny układ w stylu Quizleta) → podsumowanie.
- * Obsługuje też natychmiastowe uruchomienie przez `/nauka?start=both|words|sentences`.
+ * Widoki 5, 6, 7: konfiguracja sesji → fiszka (ciemny układ + automatyczne rundy powtórek) → podsumowanie.
+ *
+ * Mechanizm rund (relapse):
+ *  - Po przejściu wszystkich kart w rundzie, jeśli zaznaczyłeś jakieś jako „Nie umiem”,
+ *    aplikacja AUTOMATYCZNIE uruchamia kolejną rundę wyłącznie z tych nieumianych fiszek (losowo).
+ *  - Fiszki ocenione jako „Umiem” NIE pojawiają się ponownie w tej sesji.
  */
 export function StudyPage() {
   const [params] = useSearchParams();
@@ -43,13 +47,20 @@ export function StudyPage() {
   const [limit, setLimit] = useState('');
   const [shuffle, setShuffle] = useState(true);
   const [onlyNotMastered, setOnlyNotMastered] = useState(false);
+  const [autoRelapse, setAutoRelapse] = useState(true);
 
-  // Stan aktywnej sesji
+  // Stan aktywnej sesji i rund
   const [sessionId, setSessionId] = useState('');
+  const [round, setRound] = useState(1);
+  const [initialQueue, setInitialQueue] = useState<StudyCard[]>([]);
   const [queue, setQueue] = useState<StudyCard[]>([]);
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
-  const [answers, setAnswers] = useState<SessionAnswer[]>([]);
+  const [roundAnswers, setRoundAnswers] = useState<RoundAnswer[]>([]);
+  const [allAnswersCount, setAllAnswersCount] = useState({ known: 0, unknown: 0 });
+  const [masteredKeys, setMasteredKeys] = useState<Set<CardKey>>(new Set());
+  const [unknownCardsOverall, setUnknownCardsOverall] = useState<Map<CardKey, StudyCard>>(new Map());
+  const [roundBanner, setRoundBanner] = useState('');
   const [localProgress, setLocalProgress] = useState<Map<CardKey, Progress>>(new Map());
   const [configError, setConfigError] = useState('');
 
@@ -82,6 +93,23 @@ export function StudyPage() {
     return { type: 'all' };
   }, [scopeType, library?.deckItems, deckId, hskLevel, topic, topics, rangeStart, rangeEnd]);
 
+  const beginQueue = useCallback((cards: StudyCard[], freshSession: boolean) => {
+    if (freshSession) {
+      setSessionId(newId());
+      setInitialQueue(cards);
+      setRound(1);
+      setAllAnswersCount({ known: 0, unknown: 0 });
+      setMasteredKeys(new Set());
+      setUnknownCardsOverall(new Map());
+      setRoundBanner('');
+    }
+    setQueue(cards);
+    setIndex(0);
+    setFlipped(false);
+    setRoundAnswers([]);
+    setPhase('session');
+  }, []);
+
   const startSession = useCallback((overrideMode?: StudyMode) => {
     if (!library) return;
     const scope = resolveScope();
@@ -100,16 +128,10 @@ export function StudyPage() {
       return;
     }
     setConfigError('');
-    setSessionId(newId());
-    setQueue(cards);
-    setIndex(0);
-    setFlipped(false);
-    setAnswers([]);
     setLocalProgress(new Map(library.pMap));
-    setPhase('session');
-  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered]);
+    beginQueue(cards, true);
+  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, beginQueue]);
 
-  // Natychmiastowy start sesji, jeśli użytkownik kliknął „Fiszki” na stronie głównej.
   useEffect(() => {
     if (!library || didAutoStart.current || !autoStartMode) return;
     didAutoStart.current = true;
@@ -121,8 +143,15 @@ export function StudyPage() {
   const currentCard = queue[index];
   const currentProgress = currentCard ? localProgress.get(currentCard.cardKey) : undefined;
 
-  const knownInSession = answers.filter((a) => a.result === 'known').length;
-  const unknownInSession = answers.length - knownInSession;
+  const knownPillCount = masteredKeys.size;
+  const unknownPillCount = roundAnswers.filter((a) => a.result === 'unknown').length;
+
+  const startRelapseRound = useCallback((cardsToRetry: StudyCard[], nextRoundNumber: number) => {
+    const nextQueue = shuffle ? shuffleArray(cardsToRetry) : cardsToRetry;
+    setRound(nextRoundNumber);
+    setRoundBanner(`Runda ${nextRoundNumber} · powtarzasz ${nextQueue.length} nieumianych fiszek`);
+    beginQueue(nextQueue, false);
+  }, [shuffle, beginQueue]);
 
   const handleGrade = useCallback(async (result: ReviewResult) => {
     if (!currentCard) return;
@@ -133,17 +162,45 @@ export function StudyPage() {
       m.set(currentCard.cardKey, next);
       return m;
     });
-    setAnswers((prev) => [...prev, { card: currentCard, result, previous, reviewId }]);
+
+    const nextRoundAnswers = [...roundAnswers, { card: currentCard, result, previous, reviewId }];
+    setRoundAnswers(nextRoundAnswers);
+    setAllAnswersCount((prev) => ({
+      known: prev.known + (result === 'known' ? 1 : 0),
+      unknown: prev.unknown + (result === 'unknown' ? 1 : 0),
+    }));
+
+    const nextMastered = new Set(masteredKeys);
+    const nextUnknownMap = new Map(unknownCardsOverall);
+    if (result === 'known') {
+      nextMastered.add(currentCard.cardKey);
+      nextUnknownMap.delete(currentCard.cardKey);
+    } else {
+      nextMastered.delete(currentCard.cardKey);
+      nextUnknownMap.set(currentCard.cardKey, currentCard);
+    }
+    setMasteredKeys(nextMastered);
+    setUnknownCardsOverall(nextUnknownMap);
+
+    // Czy to była ostatnia karta w tej rundzie?
     if (index + 1 >= queue.length) {
-      setPhase('summary');
+      const unknownFromThisRound = nextRoundAnswers
+        .filter((a) => a.result === 'unknown')
+        .map((a) => a.card);
+
+      if (autoRelapse && unknownFromThisRound.length > 0) {
+        startRelapseRound(unknownFromThisRound, round + 1);
+      } else {
+        setPhase('summary');
+      }
     } else {
       setIndex((i) => i + 1);
       setFlipped(false);
     }
-  }, [currentCard, index, queue.length, sessionId]);
+  }, [currentCard, index, queue.length, sessionId, roundAnswers, masteredKeys, unknownCardsOverall, autoRelapse, startRelapseRound, round]);
 
   const handleUndo = useCallback(async () => {
-    const last = answers[answers.length - 1];
+    const last = roundAnswers[roundAnswers.length - 1];
     if (!last) return;
     stopSpeech();
     await undoAnswer(db, last.previous, last.reviewId);
@@ -152,10 +209,24 @@ export function StudyPage() {
       m.set(last.card.cardKey, last.previous);
       return m;
     });
-    setAnswers((prev) => prev.slice(0, -1));
+    setRoundAnswers((prev) => prev.slice(0, -1));
+    setAllAnswersCount((prev) => ({
+      known: Math.max(0, prev.known - (last.result === 'known' ? 1 : 0)),
+      unknown: Math.max(0, prev.unknown - (last.result === 'unknown' ? 1 : 0)),
+    }));
+    setMasteredKeys((prev) => {
+      const next = new Set(prev);
+      if (last.result === 'known') next.delete(last.card.cardKey);
+      return next;
+    });
+    setUnknownCardsOverall((prev) => {
+      const next = new Map(prev);
+      if (last.result === 'unknown') next.delete(last.card.cardKey);
+      return next;
+    });
     setIndex((i) => Math.max(0, i - 1));
     setFlipped(false);
-  }, [answers]);
+  }, [roundAnswers]);
 
   const handleToggleDifficult = useCallback(async () => {
     if (!currentCard) return;
@@ -205,10 +276,10 @@ export function StudyPage() {
         <h1>Konfiguracja nauki</h1>
         {library.words.length === 0 ? (
           <div className="card">
-            <p>Biblioteka jest pusta. Najpierw dodaj słowa lub zaimportuj plik CSV/TSV.</p>
+            <p>Biblioteka jest pusta. Najpierw dodaj słowa lub zaimportuj plik .apkg / CSV / TSV.</p>
             <div className="actions">
               <Link className="btn primary" to="/slowo/nowe">Dodaj słowo</Link>
-              <Link className="btn" to="/import">Importuj CSV/TSV</Link>
+              <Link className="btn" to="/import">Importuj</Link>
             </div>
           </div>
         ) : (
@@ -279,6 +350,10 @@ export function StudyPage() {
               <span>Losuj kolejność (z zachowaniem relacji słowo–zdanie)</span>
             </label>
             <label className="chip-check">
+              <input type="checkbox" checked={autoRelapse} onChange={(e) => setAutoRelapse(e.target.checked)} />
+              <span>Automatycznie powtarzaj nieumiane fiszki w kolejnej rundzie</span>
+            </label>
+            <label className="chip-check">
               <input type="checkbox" checked={onlyNotMastered} onChange={(e) => setOnlyNotMastered(e.target.checked)} />
               <span>Pomiń fiszki już opanowane</span>
             </label>
@@ -293,7 +368,7 @@ export function StudyPage() {
     );
   }
 
-  // === WIDOK 6: SESJA NAUKI (układ w stylu zrzutów ekranu) ===
+  // === WIDOK 6: SESJA NAUKI ===
   if (phase === 'session' && currentCard) {
     const isSentence = currentCard.kind === 'sentence' && currentCard.sentence;
     const textToSpeak = isSentence ? currentCard.sentence!.hanzi : currentCard.word.hanzi;
@@ -311,7 +386,10 @@ export function StudyPage() {
           >
             ✕
           </button>
-          <div className="q-counter">{index + 1} / {queue.length}</div>
+          <div className="q-counter">
+            {index + 1} / {queue.length}
+            {round > 1 ? <span className="q-round-tag"> · R{round}</span> : null}
+          </div>
           <button
             type="button"
             className="circle-btn"
@@ -327,9 +405,13 @@ export function StudyPage() {
           <div className="q-progress-fill" style={{ width: `${pct}%` }} />
         </div>
 
+        {roundBanner && (
+          <div className="q-round-banner" role="status">{roundBanner}</div>
+        )}
+
         <div className="q-pills">
-          <span className="q-pill orange" title="Nie umiem w tej sesji">{unknownInSession}</span>
-          <span className="q-pill green" title="Umiem w tej sesji">{knownInSession}</span>
+          <span className="q-pill orange" title="Nie umiem w tej rundzie">{unknownPillCount}</span>
+          <span className="q-pill green" title="Umiem w tej sesji (nie wrócą już)">{knownPillCount}</span>
         </div>
 
         <div
@@ -402,7 +484,7 @@ export function StudyPage() {
             className="icon-btn undo-btn"
             aria-label="Cofnij ostatnią ocenę"
             title="Cofnij ostatnią ocenę"
-            disabled={answers.length === 0}
+            disabled={roundAnswers.length === 0}
             onClick={() => void handleUndo()}
           >
             ↩
@@ -437,38 +519,56 @@ export function StudyPage() {
   }
 
   // === WIDOK 7: PODSUMOWANIE SESJI ===
-  const known = knownInSession;
-  const unknown = unknownInSession;
-  const acc = answers.length ? Math.round((known / answers.length) * 100) : 0;
+  const totalReviews = allAnswersCount.known + allAnswersCount.unknown;
+  const remainingUnknown = [...unknownCardsOverall.values()];
+  const acc = totalReviews ? Math.round((allAnswersCount.known / totalReviews) * 100) : 0;
 
   return (
     <section>
-      <h1>Podsumowanie sesji</h1>
+      <h1>{remainingUnknown.length === 0 && initialQueue.length > 0 && totalReviews > 0 ? 'Wszystko opanowane!' : 'Podsumowanie sesji'}</h1>
       <div className="stat-row">
-        <div className="stat"><strong>{answers.length}</strong><span>ocenionych</span></div>
-        <div className="stat stat-green"><strong>{known}</strong><span>umiem</span></div>
-        <div className="stat stat-orange"><strong>{unknown}</strong><span>nie umiem</span></div>
+        <div className="stat"><strong>{round}</strong><span>rund</span></div>
+        <div className="stat stat-green"><strong>{masteredKeys.size}</strong><span>umiem</span></div>
+        <div className="stat stat-orange"><strong>{remainingUnknown.length}</strong><span>do powtórki</span></div>
       </div>
-      <p className="muted">Skuteczność w tej sesji: <strong>{acc}%</strong></p>
+      <p className="muted">Łącznie ocen w tej sesji: <strong>{totalReviews}</strong> · skuteczność: <strong>{acc}%</strong>.</p>
 
-      {unknown > 0 && (
+      {remainingUnknown.length > 0 && (
         <div className="card">
-          <h3>Do powtórki</h3>
+          <h3>Do powtórki ({remainingUnknown.length})</h3>
           <ul className="list">
-            {answers.filter((a) => a.result === 'unknown').map((a, i) => (
-              <li key={`${a.card.cardKey}-${i}`} className="list-item">
+            {remainingUnknown.map((card) => (
+              <li key={card.cardKey} className="list-item">
                 <span className="hanzi-line grow" lang="zh-CN">
-                  {a.card.kind === 'sentence' ? a.card.sentence?.hanzi : a.card.word.hanzi}
+                  {card.kind === 'sentence' ? card.sentence?.hanzi : card.word.hanzi}
                 </span>
-                <span className="small muted">{a.card.kind === 'sentence' ? 'zdanie' : 'słowo'}</span>
+                <span className="small muted">{card.kind === 'sentence' ? 'zdanie' : 'słowo'}</span>
               </li>
             ))}
           </ul>
+          <div className="actions">
+            <button
+              className="btn primary"
+              type="button"
+              onClick={() => startRelapseRound(remainingUnknown, round + 1)}
+            >
+              Powtórz nieumiane ({remainingUnknown.length})
+            </button>
+          </div>
         </div>
       )}
 
       <div className="actions">
-        <button className="btn primary" type="button" onClick={() => setPhase('config')}>Nowa sesja</button>
+        {initialQueue.length > 0 && (
+          <button
+            className="btn"
+            type="button"
+            onClick={() => beginQueue(shuffle ? shuffleArray(initialQueue) : initialQueue, true)}
+          >
+            Powtórz całą sesję
+          </button>
+        )}
+        <button className="btn" type="button" onClick={() => setPhase('config')}>Nowa sesja</button>
         <Link className="btn" to="/statystyki">Statystyki</Link>
         <Link className="btn" to="/">Start</Link>
       </div>

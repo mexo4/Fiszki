@@ -2,7 +2,14 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
-import { missingSentenceFields, missingWordFields } from '../../db/library';
+import {
+  deleteSentence,
+  deleteSentencesBulk,
+  deleteWord,
+  deleteWordsBulk,
+  missingSentenceFields,
+  missingWordFields,
+} from '../../db/library';
 import { sentenceMatches, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
 import { sentenceKey, wordKey, type CardKey, type Mastery, type Progress } from '../../model/types';
@@ -12,17 +19,24 @@ import { SpeakButton } from '../components/SpeakButton';
 type Tab = 'words' | 'sentences';
 const PAGE = 100;
 
-/** Biblioteka: przegląd słów i zdań z wyszukiwaniem (hanzi, pinyin bez tonów, polski, temat) oraz filtrami. */
+/**
+ * Biblioteka: wyszukiwanie, filtry, wymowa oraz SZYBKIE USUWANIE
+ * (pojedynczy przycisk kosza przy każdej fiszce + tryb zaznaczania i usuwania zbiorczego).
+ */
 export function LibraryPage() {
   const [tab, setTab] = useState<Tab>('words');
   const [query, setQuery] = useState('');
-  const [hskFilter, setHskFilter] = useState('all'); // all | missing | 1..9
-  const [topicFilter, setTopicFilter] = useState('all'); // all | missing | <topic>
-  const [deckFilter, setDeckFilter] = useState('all'); // all | <deckId>
+  const [hskFilter, setHskFilter] = useState('all');
+  const [topicFilter, setTopicFilter] = useState('all');
+  const [deckFilter, setDeckFilter] = useState('all');
   const [masteryFilter, setMasteryFilter] = useState<'all' | Mastery>('all');
   const [onlyMissing, setOnlyMissing] = useState(false);
   const [onlyDifficult, setOnlyDifficult] = useState(false);
   const [limit, setLimit] = useState(PAGE);
+
+  // Szybkie usuwanie zbiorcze
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   const data = useLiveQuery(async () => {
     const [words, sentences, progressList, decks, deckItems] = await Promise.all([
@@ -52,7 +66,7 @@ export function LibraryPage() {
     return { wordsById, pMap, sentenceCount, topics: [...topicSet].sort((a, b) => a.localeCompare(b, 'pl')), deckWordIds };
   }, [data]);
 
-  if (!data || !derived) return <p>Ładowanie…</p>;
+  if (!data || !derived) return <p className="muted">Ładowanie…</p>;
 
   const { words, sentences, decks } = data;
   const { wordsById, pMap, sentenceCount, topics, deckWordIds } = derived;
@@ -88,25 +102,84 @@ export function LibraryPage() {
   });
 
   const total = tab === 'words' ? filteredWords.length : filteredSentences.length;
+  const visibleIds = tab === 'words' ? filteredWords.map((w) => w.id) : filteredSentences.map((s) => s.id);
   const hasFilters = hskFilter !== 'all' || topicFilter !== 'all' || deckFilter !== 'all' || masteryFilter !== 'all' || onlyMissing || onlyDifficult;
+
+  function switchTab(next: Tab) {
+    setTab(next);
+    setSelectedIds(new Set());
+  }
 
   function resetFilters() {
     setQuery(''); setHskFilter('all'); setTopicFilter('all'); setDeckFilter('all');
     setMasteryFilter('all'); setOnlyMissing(false); setOnlyDifficult(false); setLimit(PAGE);
   }
 
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectMode() {
+    setSelectMode((v) => !v);
+    setSelectedIds(new Set());
+  }
+
+  async function handleQuickDeleteWord(id: string, hanzi: string, sCount: number) {
+    const msg = sCount > 0
+      ? `Usunąć słowo „${hanzi}” razem z ${sCount} przypisanymi zdaniami?`
+      : `Usunąć słowo „${hanzi}”?`;
+    if (!window.confirm(msg)) return;
+    await deleteWord(db, id);
+  }
+
+  async function handleQuickDeleteSentence(id: string, hanzi: string) {
+    if (!window.confirm(`Usunąć zdanie „${hanzi}”? Słowo zostanie w bibliotece.`)) return;
+    await deleteSentence(db, id);
+  }
+
+  async function handleDeleteSelected() {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    const msg = tab === 'words'
+      ? `Usunąć ${ids.length} zaznaczonych słów (razem z ich zdaniami i postępami)?`
+      : `Usunąć ${ids.length} zaznaczonych zdań? Słowa zostaną w bibliotece.`;
+    if (!window.confirm(msg)) return;
+    if (tab === 'words') {
+      await deleteWordsBulk(db, ids);
+    } else {
+      await deleteSentencesBulk(db, ids);
+    }
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  }
+
   return (
     <section>
       <div className="section-head">
         <h1>Biblioteka</h1>
-        <Link className="btn primary small" to="/slowo/nowe">+ Słowo</Link>
+        <div className="actions tight">
+          {words.length > 0 && (
+            <button
+              type="button"
+              className={`btn small ${selectMode ? 'primary' : ''}`}
+              onClick={toggleSelectMode}
+            >
+              {selectMode ? 'Anuluj zaznaczanie' : 'Zaznacz'}
+            </button>
+          )}
+          <Link className="btn primary small" to="/slowo/nowe">+ Słowo</Link>
+        </div>
       </div>
 
       <div className="tabs" role="tablist">
         <button role="tab" aria-selected={tab === 'words'} className={tab === 'words' ? 'active' : ''}
-          onClick={() => setTab('words')}>Słowa ({words.length})</button>
+          onClick={() => switchTab('words')}>Słowa ({words.length})</button>
         <button role="tab" aria-selected={tab === 'sentences'} className={tab === 'sentences' ? 'active' : ''}
-          onClick={() => setTab('sentences')}>Zdania ({sentences.length})</button>
+          onClick={() => switchTab('sentences')}>Zdania ({sentences.length})</button>
       </div>
 
       <input
@@ -152,22 +225,59 @@ export function LibraryPage() {
         <span className="muted grow right-text">Wyniki: {total}</span>
       </div>
 
+      {selectMode && (
+        <div className="bulk-bar">
+          <span className="small">Zaznaczono: <strong>{selectedIds.size}</strong></span>
+          <div className="actions tight">
+            <button type="button" className="btn small" onClick={() => setSelectedIds(new Set(visibleIds))}>
+              Zaznacz wszystkie ({visibleIds.length})
+            </button>
+            <button type="button" className="btn small" onClick={() => setSelectedIds(new Set())} disabled={selectedIds.size === 0}>
+              Odznacz
+            </button>
+            <button type="button" className="btn small danger" onClick={() => void handleDeleteSelected()} disabled={selectedIds.size === 0}>
+              Usuń zaznaczone ({selectedIds.size})
+            </button>
+          </div>
+        </div>
+      )}
+
       {tab === 'words' ? (
         <ul className="list">
           {filteredWords.slice(0, limit).map((w) => {
             const p = pMap.get(wordKey(w.id));
+            const sCount = sentenceCount.get(w.id) ?? 0;
             return (
               <li key={w.id} className="list-row">
+                {selectMode && (
+                  <input
+                    type="checkbox"
+                    className="row-check"
+                    aria-label={`Zaznacz ${w.hanzi}`}
+                    checked={selectedIds.has(w.id)}
+                    onChange={() => toggleSelect(w.id)}
+                  />
+                )}
                 <Link to={`/slowo/${w.id}`} className="list-item grow">
                   <span className="hanzi-sm" lang="zh-CN">{w.hanzi}</span>
                   <span className="grow">
                     <span className="pinyin">{w.pinyin}</span> {w.meaningPl}
+                    {w.topics.map((t) => <span key={t} className="badge ml">{t}</span>)}
                     {p?.difficult && <span className="badge warn ml">trudna</span>}
                     <MissingBadges fields={missingWordFields(w)} />
                   </span>
-                  <span className="muted small">{sentenceCount.get(w.id) ?? 0} zd.</span>
+                  <span className="muted small">{sCount} zd.</span>
                 </Link>
-                <SpeakButton text={w.hanzi} label="" title={`Odtwórz wymowę: ${w.hanzi}`} />
+                <SpeakButton text={w.hanzi} label="" className="icon-btn sm" title={`Odtwórz wymowę: ${w.hanzi}`} />
+                <button
+                  type="button"
+                  className="icon-btn sm del-btn"
+                  title={`Usuń słowo ${w.hanzi}`}
+                  aria-label={`Usuń słowo ${w.hanzi}`}
+                  onClick={() => void handleQuickDeleteWord(w.id, w.hanzi, sCount)}
+                >
+                  🗑
+                </button>
               </li>
             );
           })}
@@ -179,6 +289,15 @@ export function LibraryPage() {
             const p = pMap.get(sentenceKey(s.id));
             return (
               <li key={s.id} className="list-row">
+                {selectMode && (
+                  <input
+                    type="checkbox"
+                    className="row-check"
+                    aria-label={`Zaznacz ${s.hanzi}`}
+                    checked={selectedIds.has(s.id)}
+                    onChange={() => toggleSelect(s.id)}
+                  />
+                )}
                 <Link to={`/slowo/${s.wordId}`} className="list-item grow">
                   <span className="grow">
                     <span className="hanzi-line" lang="zh-CN">{s.hanzi}</span>
@@ -188,7 +307,16 @@ export function LibraryPage() {
                   </span>
                   <span className="small muted" title="Słowo, do którego należy zdanie">→ {w?.hanzi ?? '?'}</span>
                 </Link>
-                <SpeakButton text={s.hanzi} label="" title={`Odtwórz wymowę zdania: ${s.hanzi}`} />
+                <SpeakButton text={s.hanzi} label="" className="icon-btn sm" title={`Odtwórz wymowę zdania: ${s.hanzi}`} />
+                <button
+                  type="button"
+                  className="icon-btn sm del-btn"
+                  title={`Usuń zdanie ${s.hanzi}`}
+                  aria-label={`Usuń zdanie ${s.hanzi}`}
+                  onClick={() => void handleQuickDeleteSentence(s.id, s.hanzi)}
+                >
+                  🗑
+                </button>
               </li>
             );
           })}

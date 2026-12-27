@@ -50,7 +50,20 @@ describe('import CSV/TSV', () => {
     const preview = buildImportPreview(table, mapping, []);
     expect(preview.sentences[0].missingParent).toBe(true);
     expect(preview.sentences[0].warnings.some((w) => /nie znaleziono słowa/.test(w))).toBe(true);
-    expect(preview.sentences[0].warnings).toContain('brak pinyinu');
+    expect(preview.sentences[0].pinyin).toContain('nǐ'); // pinyin uzupełniony automatycznie offline!
     expect(preview.sentences[0].warnings).toContain('brak tłumaczenia');
+  });
+
+  it('pomija dyrektywy nagłówka Anki (#separator:tab, #html:true) i czyści [sound:...] oraz ♦', () => {
+    const raw = '#separator:tab\n#html:true\n我\twǒ\t♦ I ♦ we [sound:abc.mp3]\ttrad: <b>我</b>是老師。<br />hans: <b>我</b>是老师。\tWǒ shì lǎoshī.\tI\'m a teacher.\n';
+    const table = parseDelimitedText(raw);
+    expect(table.delimiter).toBe('\t');
+    expect(table.rows).toHaveLength(1);
+    const mapping = guessMapping(table);
+    const preview = buildImportPreview(table, mapping, []);
+    expect(preview.words).toHaveLength(1);
+    expect(preview.words[0].hanzi).toBe('我');
+    expect(preview.words[0].meaningPl).toBe('I; we');
+    expect(preview.sentences[0].hanzi).toBe('我是老师。');
   });
 });

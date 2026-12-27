@@ -92,14 +92,35 @@ export async function updateWord(db: FiszkiDB, id: string, patch: Partial<WordIn
  * Transakcja gwarantuje: albo wszystko się usunie, albo nic (np. przy błędzie).
  */
 export async function deleteWord(db: FiszkiDB, id: string): Promise<void> {
+  await deleteWordsBulk(db, [id]);
+}
+
+/**
+ * Masowe usuwanie słów wraz z ich zdaniami, postępami, historią i odnośnikami z zestawów.
+ * Wszystko w jednej transakcji – szybkie nawet dla setek fiszek.
+ */
+export async function deleteWordsBulk(db: FiszkiDB, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const uniqueIds = [...new Set(ids)];
   await db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.deckItems], async () => {
-    const sentenceIds = (await db.sentences.where('wordId').equals(id).primaryKeys()) as string[];
-    const keys = [wordKey(id), ...sentenceIds.map(sentenceKey)];
+    const sentenceIds = (await db.sentences.where('wordId').anyOf(uniqueIds).primaryKeys()) as string[];
+    const keys = [...uniqueIds.map(wordKey), ...sentenceIds.map(sentenceKey)];
     await db.progress.bulkDelete(keys);
     await db.reviews.where('cardKey').anyOf(keys).delete();
     await db.sentences.bulkDelete(sentenceIds);
-    await db.deckItems.where('wordId').equals(id).delete();
-    await db.words.delete(id);
+    await db.deckItems.where('wordId').anyOf(uniqueIds).delete();
+    await db.words.bulkDelete(uniqueIds);
+  });
+}
+
+export async function deleteSentencesBulk(db: FiszkiDB, ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const uniqueIds = [...new Set(ids)];
+  await db.transaction('rw', [db.sentences, db.progress, db.reviews], async () => {
+    const keys = uniqueIds.map(sentenceKey);
+    await db.progress.bulkDelete(keys);
+    await db.reviews.where('cardKey').anyOf(keys).delete();
+    await db.sentences.bulkDelete(uniqueIds);
   });
 }
 

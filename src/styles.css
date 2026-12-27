@@ -188,6 +188,14 @@ h3 { font-size: 1.05rem; margin: 0.5rem 0 0.5rem; color: var(--fg); }
   border-bottom: 1px solid #262e4d; text-decoration: none; color: inherit; min-width: 0;
 }
 .list-item:hover { background: rgba(255, 255, 255, 0.04); border-radius: 8px; }
+.del-btn { color: var(--muted); font-size: 1rem; }
+.del-btn:hover { color: var(--danger-fg); background: var(--danger-bg); }
+.row-check { width: 18px; height: 18px; accent-color: var(--accent); flex-shrink: 0; cursor: pointer; }
+.bulk-bar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 0.5rem; background: var(--surface-deep); border: 1px solid var(--accent-soft);
+  border-radius: 12px; padding: 0.55rem 0.85rem; margin-bottom: 0.65rem;
+}
 
 /* Chińskie znaki i pinyin */
 .hanzi-sm, .hanzi-lg, .hanzi-line, .hanzi-input, .q-word, .q-sent { font-family: var(--font-zh); }
@@ -241,6 +249,12 @@ h3 { font-size: 1.05rem; margin: 0.5rem 0 0.5rem; color: var(--fg); }
 }
 .q-topbar { display: flex; align-items: center; justify-content: space-between; }
 .q-counter { font-weight: 700; font-size: 1.05rem; letter-spacing: 0.02em; }
+.q-round-tag { color: var(--orange); font-size: 0.92rem; }
+.q-round-banner {
+  text-align: center; font-size: 0.88rem; font-weight: 600;
+  color: var(--orange); background: var(--orange-bg); border: 1px solid var(--orange-border);
+  border-radius: 999px; padding: 0.3rem 0.85rem; align-self: center;
+}
 
 .q-progress-track { height: 4px; background: #262c4a; border-radius: 999px; overflow: hidden; margin: -0.25rem -1rem 0; }
 .q-progress-fill { height: 100%; background: var(--fg); transition: width 0.2s ease; }

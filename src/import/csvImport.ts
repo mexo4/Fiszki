@@ -1,13 +1,17 @@
 import type { FiszkiDB } from '../db/database';
-import { addSentence, addWord } from '../db/library';
-import type { Word } from '../model/types';
+import { normalizeTopics } from '../db/library';
+import { addWordsToDeck, createDeck } from '../db/decks';
+import { generatePinyin, lookupWordSync } from '../autofill/dict';
+import { detectTopics } from '../autofill/topics';
+import { newId } from '../model/id';
+import type { Sentence, Word } from '../model/types';
 
 /**
- * IMPORT DANYCH (CSV / TSV)
- * -------------------------
- * Architektura etapowa: źródło → wiersze (string[][]) → podgląd/mapowanie → walidacja → zapis.
- * Dzięki temu w przyszłości można dodać importer `.apkg` jako nowe źródło wierszy,
- * bez zmieniania reszty procesu.
+ * IMPORT DANYCH (CSV / TSV oraz .apkg)
+ * ------------------------------------
+ * Wspólny typ `ImportPreview` i funkcja `executeImport` obsługują oba źródła:
+ *  - pliki/tekst CSV/TSV (w tym eksport Anki „Notes in Plain Text”),
+ *  - bezpośredni import archiwów Anki `.apkg` (patrz `apkgImport.ts`).
  */
 
 export type Delimiter = ',' | '\t' | ';';
@@ -68,6 +72,7 @@ export interface ImportPreview {
   words: PreviewWordItem[];
   sentences: PreviewSentenceItem[];
   errors: string[];
+  suggestedDeckName?: string;
 }
 
 export interface ImportResult {
@@ -75,11 +80,44 @@ export interface ImportResult {
   skippedDuplicates: number;
   addedSentences: number;
   errors: string[];
+  createdDeckName?: string;
 }
 
-/** Automatycznie zgaduje separator (tabulator z Anki, średnik z polskiego Excela albo przecinek). */
+/** Czyści tekst pola Anki: usuwa `[sound:...]`, `<img ...>`, tagi HTML, rozdziela `♦`. */
+export function cleanAnkiText(value: string): string {
+  let s = value
+    .replace(/\[sound:[^\]]*\]/gi, '')
+    .replace(/<img[^>]*>/gi, '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s*♦\s*/g, '; ')
+    .replace(/\s*;\s*(;\s*)+/g, '; ')
+    .replace(/^\s*;\s*/, '')
+    .replace(/\s*;\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Jeśli w polu jest para „trad: ... hans: ...”, zostawiamy uproszczone znaki (hans).
+  const hansMatch = s.match(/hans:\s*(.+)$/i);
+  if (hansMatch) {
+    s = hansMatch[1].trim();
+  }
+  return s;
+}
+
+/** Automatycznie zgaduje separator (pomijając linie `#...` z nagłówka eksportu Anki). */
 export function detectDelimiter(text: string): Delimiter {
-  const sample = text.replace(/^\uFEFF/, '').split(/\r?\n/).slice(0, 10).join('\n');
+  const sample = text
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('#'))
+    .slice(0, 10)
+    .join('\n');
   const tabs = (sample.match(/\t/g) ?? []).length;
   const semis = (sample.match(/;/g) ?? []).length;
   const commas = (sample.match(/,/g) ?? []).length;
@@ -88,10 +126,23 @@ export function detectDelimiter(text: string): Delimiter {
   return ',';
 }
 
-/** Prosty, poprawny parser RFC 4180 (cudzysłowy, ucieczki `""`, BOM, CRLF). */
+/** Prosty parser RFC 4180 (cudzysłowy, ucieczki `""`, BOM, CRLF, pomijanie linii `#...` z Anki). */
 export function parseDelimitedText(raw: string, forcedDelimiter?: Delimiter): ParsedTable {
   const text = raw.replace(/^\uFEFF/, '');
-  const delimiter = forcedDelimiter ?? detectDelimiter(text);
+  let delimiter = forcedDelimiter;
+
+  // Anki w pierwszej linii podaje np. `#separator:tab`.
+  if (!delimiter) {
+    const sepLine = text.match(/^#separator:\s*(\w+)/im);
+    if (sepLine) {
+      const s = sepLine[1].toLowerCase();
+      if (s === 'tab') delimiter = '\t';
+      else if (s === 'semicolon') delimiter = ';';
+      else if (s === 'comma') delimiter = ',';
+    }
+  }
+  delimiter = delimiter ?? detectDelimiter(text);
+
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -114,7 +165,11 @@ export function parseDelimitedText(raw: string, forcedDelimiter?: Delimiter): Pa
     } else if (ch === '\n' || ch === '\r') {
       if (ch === '\r' && text[i + 1] === '\n') i++;
       row.push(field.trim());
-      if (row.some((c) => c !== '')) rows.push(row);
+      const firstCell = row[0] ?? '';
+      // Pomijamy puste wiersze oraz dyrektywy Anki typu `#separator:tab`, `#html:true`.
+      if (row.some((c) => c !== '') && !firstCell.startsWith('#')) {
+        rows.push(row);
+      }
       row = [];
       field = '';
     } else {
@@ -122,15 +177,12 @@ export function parseDelimitedText(raw: string, forcedDelimiter?: Delimiter): Pa
     }
   }
   row.push(field.trim());
-  if (row.some((c) => c !== '')) rows.push(row);
+  if (row.some((c) => c !== '') && !(row[0] ?? '').startsWith('#')) {
+    rows.push(row);
+  }
 
   const columnCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
   return { delimiter, rows, columnCount };
-}
-
-/** Usuwa proste tagi HTML (częste w eksportach z Anki, np. <b>学</b><br>). */
-function stripHtml(value: string): string {
-  return value.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').trim();
 }
 
 function parseHskCell(raw: string): { value: number | null; warning?: string } {
@@ -200,7 +252,7 @@ export function buildImportPreview(
     const rowNumber = i + 1;
     const get = (field: ImportField): string => {
       const idx = mapping.columns.indexOf(field);
-      return idx >= 0 ? stripHtml(rawRow[idx] ?? '') : '';
+      return idx >= 0 ? cleanAnkiText(rawRow[idx] ?? '') : '';
     };
 
     const kindRaw = get('kind').toLowerCase();
@@ -220,22 +272,33 @@ export function buildImportPreview(
     const sTrans = get('sentenceTranslationPl');
     const sNotes = get('sentenceNotes');
 
-    // Przypadek 1: wiersz oznaczony jako samo zdanie (powiązane ze słowem z kolumny wordHanzi).
-    if (isMarkedSentence || (mapping.defaultRowKind === 'sentence')) {
+    const hasSentenceCol = mapping.columns.includes('sentenceHanzi');
+    const looksLikeStandaloneSentence =
+      mapping.defaultRowKind === 'auto' &&
+      !hasSentenceCol &&
+      !isMarkedWord &&
+      /[。！？!?]/.test(wHanzi) &&
+      wHanzi.length > 3;
+
+    if (isMarkedSentence || mapping.defaultRowKind === 'sentence' || looksLikeStandaloneSentence) {
       const hanzi = sHanzi || wHanzi;
       const parent = sHanzi ? wHanzi : '';
       if (!hanzi) { errors.push(`Wiersz ${rowNumber}: brak treści zdania.`); continue; }
+      const effectivePinyin = sPinyin || (looksLikeStandaloneSentence ? wPinyin : '') || generatePinyin(hanzi);
+      const effectiveTrans = sTrans || (looksLikeStandaloneSentence ? wMeaning : '');
       const warnings: string[] = [];
-      if (!sPinyin) warnings.push('brak pinyinu');
-      if (!sTrans) warnings.push('brak tłumaczenia');
-      const missingParent = !parent || (!existingSet.has(parent) && !seenInImport.has(parent));
-      if (missingParent) warnings.push(parent ? `nie znaleziono słowa „${parent}”` : 'brak powiązanego słowa');
+      if (!effectivePinyin) warnings.push('brak pinyinu');
+      if (!effectiveTrans) warnings.push('brak tłumaczenia');
+      const allKnown = [...new Set([...existingSet, ...seenInImport])].sort((a, b) => b.length - a.length);
+      const resolvedParent = parent || (looksLikeStandaloneSentence ? allKnown.find((w) => hanzi.includes(w)) ?? '' : '');
+      const missingParent = !resolvedParent || (!existingSet.has(resolvedParent) && !seenInImport.has(resolvedParent));
+      if (missingParent) warnings.push(resolvedParent ? `nie znaleziono słowa „${resolvedParent}”` : 'brak powiązanego słowa');
       sentences.push({
         rowNumber,
-        parentWordHanzi: parent,
+        parentWordHanzi: resolvedParent,
         hanzi,
-        pinyin: sPinyin,
-        translationPl: sTrans,
+        pinyin: effectivePinyin,
+        translationPl: effectiveTrans,
         notes: sNotes,
         missingParent,
         warnings,
@@ -243,23 +306,31 @@ export function buildImportPreview(
       continue;
     }
 
-    // Przypadek 2: słowo (opcjonalnie z powiązanym zdaniem w tym samym wierszu!).
     if (wHanzi) {
       const warnings: string[] = [];
       const hsk = parseHskCell(wHskRaw);
       if (hsk.warning) warnings.push(hsk.warning);
-      if (!wPinyin) warnings.push('brak pinyinu');
+      // Automatyczne uzupełnianie pinyin, HSK i tematów ze słownika offline podczas importu CSV/TSV!
+      const offline = lookupWordSync(wHanzi);
+      const finalPinyin = wPinyin || offline.pinyin || generatePinyin(wHanzi);
+      const finalHsk = hsk.value ?? offline.hskLevel;
+      const parsedTopics = wTopicsRaw ? normalizeTopics(wTopicsRaw.split(/[,;]/)) : [];
+      const finalTopics = parsedTopics.length > 0
+        ? parsedTopics
+        : detectTopics(wHanzi, [...offline.meaningsEn.slice(0, 2), wMeaning]);
+
+      if (!finalPinyin) warnings.push('brak pinyinu');
       if (!wMeaning) warnings.push('brak znaczenia');
       const isDuplicate = existingSet.has(wHanzi) || seenInImport.has(wHanzi);
       seenInImport.add(wHanzi);
       words.push({
         rowNumber,
         hanzi: wHanzi,
-        pinyin: wPinyin,
+        pinyin: finalPinyin,
         meaningPl: wMeaning,
         extraMeanings: wExtra,
-        hskLevel: hsk.value,
-        topics: wTopicsRaw ? wTopicsRaw.split(/[,;]/).map((t) => t.trim().toLowerCase()).filter(Boolean) : [],
+        hskLevel: finalHsk,
+        topics: finalTopics,
         notes: wNotes,
         isDuplicate,
         warnings,
@@ -268,7 +339,6 @@ export function buildImportPreview(
       errors.push(`Wiersz ${rowNumber}: brak hanzi słowa i zdania.`);
     }
 
-    // Jeśli wiersz zawiera także zdanie (np. układ: słowo | pinyin | znaczenie | zdanie | pinyin zdania | tłumaczenie)
     if (!isMarkedWord && sHanzi) {
       const warnings: string[] = [];
       if (!sPinyin) warnings.push('brak pinyinu');
@@ -291,60 +361,94 @@ export function buildImportPreview(
   return { words, sentences, errors };
 }
 
-/** Zapisuje zatwierdzony podgląd do bazy. Nie kasuje ani nie nadpisuje istniejących fiszek. */
+/**
+ * Zapisuje zatwierdzony podgląd do bazy w JEDNEJ zbiorczej transakcji (`bulkAdd`),
+ * dzięki czemu import kilkuset fiszek trwa ułamek sekundy.
+ */
 export async function executeImport(
   db: FiszkiDB,
   preview: ImportPreview,
-  options: { skipDuplicates: boolean },
+  options: { skipDuplicates: boolean; createDeckName?: string },
 ): Promise<ImportResult> {
   const existing = await db.words.toArray();
   const wordIdByHanzi = new Map(existing.map((w) => [w.hanzi.trim(), w.id]));
 
-  let addedWords = 0;
+  const wordsToInsert: Word[] = [];
+  const sentencesToInsert: Sentence[] = [];
+  const deckWordIds: string[] = [];
   let skippedDuplicates = 0;
-  let addedSentences = 0;
   const errors: string[] = [...preview.errors];
+  const baseNow = Date.now();
 
-  for (const w of preview.words) {
-    if (options.skipDuplicates && wordIdByHanzi.has(w.hanzi)) {
+  for (let i = 0; i < preview.words.length; i++) {
+    const w = preview.words[i];
+    const hanzi = w.hanzi.trim();
+    if (!hanzi) {
+      errors.push(`Wiersz ${w.rowNumber}: puste hanzi.`);
+      continue;
+    }
+    if (options.skipDuplicates && wordIdByHanzi.has(hanzi)) {
+      deckWordIds.push(wordIdByHanzi.get(hanzi)!);
       skippedDuplicates++;
       continue;
     }
-    try {
-      const created = await addWord(db, {
-        hanzi: w.hanzi,
-        pinyin: w.pinyin,
-        meaningPl: w.meaningPl,
-        extraMeanings: w.extraMeanings,
-        hskLevel: w.hskLevel,
-        topics: w.topics,
-        notes: w.notes,
-      });
-      if (!wordIdByHanzi.has(w.hanzi)) wordIdByHanzi.set(w.hanzi, created.id);
-      addedWords++;
-    } catch (e) {
-      errors.push(`Wiersz ${w.rowNumber} (${w.hanzi}): ${(e as Error).message}`);
-    }
+    const id = newId();
+    const record: Word = {
+      id,
+      hanzi,
+      pinyin: w.pinyin.trim(),
+      meaningPl: w.meaningPl.trim(),
+      extraMeanings: w.extraMeanings.trim(),
+      hskLevel: w.hskLevel,
+      topics: normalizeTopics(w.topics),
+      notes: w.notes.trim(),
+      createdAt: baseNow + i,
+      updatedAt: baseNow + i,
+    };
+    wordsToInsert.push(record);
+    if (!wordIdByHanzi.has(hanzi)) wordIdByHanzi.set(hanzi, id);
+    deckWordIds.push(id);
   }
 
-  for (const s of preview.sentences) {
-    const parentId = wordIdByHanzi.get(s.parentWordHanzi);
+  for (let i = 0; i < preview.sentences.length; i++) {
+    const s = preview.sentences[i];
+    const parentId = wordIdByHanzi.get(s.parentWordHanzi.trim());
     if (!parentId) {
       errors.push(`Wiersz ${s.rowNumber}: pominięto zdanie „${s.hanzi}” — brak słowa „${s.parentWordHanzi || '?'}”.`);
       continue;
     }
-    try {
-      await addSentence(db, parentId, {
-        hanzi: s.hanzi,
-        pinyin: s.pinyin,
-        translationPl: s.translationPl,
-        notes: s.notes,
-      });
-      addedSentences++;
-    } catch (e) {
-      errors.push(`Wiersz ${s.rowNumber} (${s.hanzi}): ${(e as Error).message}`);
-    }
+    const hanzi = s.hanzi.trim();
+    if (!hanzi) continue;
+    sentencesToInsert.push({
+      id: newId(),
+      wordId: parentId,
+      hanzi,
+      pinyin: s.pinyin.trim(),
+      translationPl: s.translationPl.trim(),
+      notes: s.notes.trim(),
+      createdAt: baseNow + wordsToInsert.length + i,
+      updatedAt: baseNow + wordsToInsert.length + i,
+    });
   }
 
-  return { addedWords, skippedDuplicates, addedSentences, errors };
+  await db.transaction('rw', [db.words, db.sentences], async () => {
+    if (wordsToInsert.length > 0) await db.words.bulkAdd(wordsToInsert);
+    if (sentencesToInsert.length > 0) await db.sentences.bulkAdd(sentencesToInsert);
+  });
+
+  let createdDeckName: string | undefined;
+  const deckName = options.createDeckName?.trim();
+  if (deckName && deckWordIds.length > 0) {
+    const deck = await createDeck(db, deckName, 'Zestaw utworzony podczas importu');
+    await addWordsToDeck(db, deck.id, deckWordIds);
+    createdDeckName = deck.name;
+  }
+
+  return {
+    addedWords: wordsToInsert.length,
+    skippedDuplicates,
+    addedSentences: sentencesToInsert.length,
+    errors,
+    createdDeckName,
+  };
 }
