@@ -4,12 +4,16 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { clearAllData } from '../../db/backup';
 import {
+  applyHiddenCutoffRule,
   deleteSentence,
   deleteSentencesBulk,
   deleteWord,
   deleteWordsBulk,
   missingSentenceFields,
   missingWordFields,
+  setWordsHidden,
+  unhideNextWords,
+  type HideDirection,
 } from '../../db/library';
 import { sentenceMatches, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
@@ -18,11 +22,12 @@ import { MissingBadges } from '../components/MissingBadges';
 import { SpeakButton } from '../components/SpeakButton';
 
 type Tab = 'words' | 'sentences';
+type VisibilityFilter = 'active' | 'all' | 'hidden';
 const PAGE = 100;
 
 /**
- * Biblioteka: wyszukiwanie, filtry, wymowa oraz SZYBKIE USUWANIE
- * (pojedynczy przycisk kosza przy każdej fiszce + tryb zaznaczania i usuwania zbiorczego).
+ * Biblioteka: wyszukiwanie, filtry, wymowa, szybkie usuwanie oraz ogólne reguły ukrywania słów
+ * (pojedynczo, zbiorczo, albo wszystko po/przed wskazanym słowem granicznym, np. po 国).
  */
 export function LibraryPage() {
   const [tab, setTab] = useState<Tab>('words');
@@ -31,13 +36,21 @@ export function LibraryPage() {
   const [topicFilter, setTopicFilter] = useState('all');
   const [deckFilter, setDeckFilter] = useState('all');
   const [masteryFilter, setMasteryFilter] = useState<'all' | Mastery>('all');
+  const [visibility, setVisibility] = useState<VisibilityFilter>('active');
   const [onlyMissing, setOnlyMissing] = useState(false);
   const [onlyDifficult, setOnlyDifficult] = useState(false);
   const [limit, setLimit] = useState(PAGE);
 
-  // Szybkie usuwanie zbiorcze
+  // Szybkie usuwanie / ukrywanie zbiorcze
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // Panel ogólnych reguł ukrywania
+  const [showHideRules, setShowHideRules] = useState(false);
+  const [cutoffWordId, setCutoffWordId] = useState('');
+  const [cutoffDirection, setCutoffDirection] = useState<HideDirection>('after');
+  const [resetOpposite, setResetOpposite] = useState(true);
+  const [ruleStatus, setRuleStatus] = useState('');
 
   const data = useLiveQuery(async () => {
     const [words, sentences, progressList, decks, deckItems] = await Promise.all([
@@ -64,16 +77,28 @@ export function LibraryPage() {
       set.add(di.wordId);
       deckWordIds.set(di.deckId, set);
     }
-    return { wordsById, pMap, sentenceCount, topics: [...topicSet].sort((a, b) => a.localeCompare(b, 'pl')), deckWordIds };
+    const hiddenCount = data.words.filter((w) => w.hidden).length;
+    return {
+      wordsById,
+      pMap,
+      sentenceCount,
+      topics: [...topicSet].sort((a, b) => a.localeCompare(b, 'pl')),
+      deckWordIds,
+      hiddenCount,
+    };
   }, [data]);
 
   if (!data || !derived) return <p className="muted">Ładowanie…</p>;
 
   const { words, sentences, decks } = data;
-  const { wordsById, pMap, sentenceCount, topics, deckWordIds } = derived;
+  const { wordsById, pMap, sentenceCount, topics, deckWordIds, hiddenCount } = derived;
   const allowedDeckWords = deckFilter !== 'all' ? deckWordIds.get(deckFilter) ?? new Set<string>() : null;
+  const effectiveCutoffId = cutoffWordId && wordsById.has(cutoffWordId) ? cutoffWordId : (words[0]?.id ?? '');
 
   const filteredWords = words.filter((w) => {
+    const isHidden = Boolean(w.hidden);
+    if (visibility === 'active' && isHidden) return false;
+    if (visibility === 'hidden' && !isHidden) return false;
     if (!wordMatches(w, query)) return false;
     if (allowedDeckWords && !allowedDeckWords.has(w.id)) return false;
     if (hskFilter === 'missing' && w.hskLevel !== null) return false;
@@ -89,6 +114,9 @@ export function LibraryPage() {
 
   const filteredSentences = sentences.filter((s) => {
     const w = wordsById.get(s.wordId);
+    const isHidden = Boolean(w?.hidden);
+    if (visibility === 'active' && isHidden) return false;
+    if (visibility === 'hidden' && !isHidden) return false;
     if (!sentenceMatches(s, query) && !(w && wordMatches(w, query))) return false;
     if (allowedDeckWords && !allowedDeckWords.has(s.wordId)) return false;
     if (hskFilter === 'missing' && w?.hskLevel !== null) return false;
@@ -104,7 +132,7 @@ export function LibraryPage() {
 
   const total = tab === 'words' ? filteredWords.length : filteredSentences.length;
   const visibleIds = tab === 'words' ? filteredWords.map((w) => w.id) : filteredSentences.map((s) => s.id);
-  const hasFilters = hskFilter !== 'all' || topicFilter !== 'all' || deckFilter !== 'all' || masteryFilter !== 'all' || onlyMissing || onlyDifficult;
+  const hasFilters = hskFilter !== 'all' || topicFilter !== 'all' || deckFilter !== 'all' || masteryFilter !== 'all' || visibility !== 'active' || onlyMissing || onlyDifficult;
 
   function switchTab(next: Tab) {
     setTab(next);
@@ -113,7 +141,7 @@ export function LibraryPage() {
 
   function resetFilters() {
     setQuery(''); setHskFilter('all'); setTopicFilter('all'); setDeckFilter('all');
-    setMasteryFilter('all'); setOnlyMissing(false); setOnlyDifficult(false); setLimit(PAGE);
+    setMasteryFilter('all'); setVisibility('active'); setOnlyMissing(false); setOnlyDifficult(false); setLimit(PAGE);
   }
 
   function toggleSelect(id: string) {
@@ -158,14 +186,45 @@ export function LibraryPage() {
     setSelectMode(false);
   }
 
+  async function handleHideSelected(hidden: boolean) {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    const changed = await setWordsHidden(db, ids, hidden);
+    setRuleStatus(hidden ? `Ukryto ${changed} słów.` : `Odkryto ${changed} słów.`);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  }
+
   async function handleDeleteAllLibrary() {
-    const totalWords = words.length;
-    const totalSents = sentences.length;
-    if (totalWords === 0 && totalSents === 0) return;
-    if (!window.confirm(`Usunąć WSZYSTKIE fiszki z biblioteki (${totalWords} słów i ${totalSents} zdań)? Tego nie da się cofnąć.`)) return;
+    if (words.length === 0 && sentences.length === 0) return;
+    if (!window.confirm(`Usunąć WSZYSTKIE fiszki z biblioteki (${words.length} słów i ${sentences.length} zdań)? Tego nie da się cofnąć.`)) return;
     await clearAllData(db);
     setSelectedIds(new Set());
     setSelectMode(false);
+  }
+
+  async function handleApplyCutoffRule() {
+    if (!effectiveCutoffId) return;
+    const cutoffWord = wordsById.get(effectiveCutoffId);
+    const res = await applyHiddenCutoffRule(db, effectiveCutoffId, cutoffDirection, resetOpposite);
+    const dirLabel = cutoffDirection === 'after' ? 'po słowie' : 'przed słowem';
+    setRuleStatus(`Reguła zastosowana (${dirLabel} „${cutoffWord?.hanzi ?? '?'}”): widocznych ${res.visibleTotal}, ukrytych ${res.hiddenTotal}.`);
+  }
+
+  async function handleHideAfterWord(wordId: string, hanzi: string) {
+    const res = await applyHiddenCutoffRule(db, wordId, 'after', true);
+    setRuleStatus(`Ukryto słowa po „${hanzi}”: widocznych ${res.visibleTotal}, ukrytych ${res.hiddenTotal}.`);
+  }
+
+  async function handleUnhideNext(n: number) {
+    const count = await unhideNextWords(db, n);
+    setRuleStatus(count > 0 ? `Odkryto kolejne ${count} słów.` : 'Brak ukrytych słów.');
+  }
+
+  async function handleUnhideAll() {
+    const hiddenIds = words.filter((w) => w.hidden).map((w) => w.id);
+    const count = await setWordsHidden(db, hiddenIds, false);
+    setRuleStatus(`Odkryto wszystkie ukryte słowa (${count}).`);
   }
 
   return (
@@ -175,6 +234,13 @@ export function LibraryPage() {
         <div className="actions tight">
           {words.length > 0 && (
             <>
+              <button
+                type="button"
+                className={`btn small ${showHideRules ? 'primary' : ''}`}
+                onClick={() => setShowHideRules((v) => !v)}
+              >
+                Ukrywanie{hiddenCount > 0 ? ` (${hiddenCount})` : ''}
+              </button>
               <button
                 type="button"
                 className={`btn small ${selectMode ? 'primary' : ''}`}
@@ -196,9 +262,58 @@ export function LibraryPage() {
         </div>
       </div>
 
+      {showHideRules && words.length > 0 && (
+        <div className="card form rule-panel">
+          <h3>Reguły ukrywania słów</h3>
+          <p className="small muted">
+            Ukryte słowa zostają w bibliotece, ale nie pojawiają się w nauce ani w domyślnym widoku.
+            Możesz ustawić granicę na dowolnym słowie albo ukrywać pojedynczo.
+          </p>
+          <div className="form-row">
+            <label className="grow">Działanie
+              <select value={cutoffDirection} onChange={(e) => setCutoffDirection(e.target.value as HideDirection)}>
+                <option value="after">Ukryj wszystkie słowa PO wybranym (zostaw do niego)</option>
+                <option value="before">Ukryj wszystkie słowa PRZED wybranym (zostaw od niego)</option>
+              </select>
+            </label>
+            <label className="grow">Słowo graniczne
+              <select value={effectiveCutoffId} onChange={(e) => setCutoffWordId(e.target.value)}>
+                {words.map((w, idx) => (
+                  <option key={w.id} value={w.id}>
+                    {idx + 1}. {w.hanzi} — {w.pinyin || '—'} ({w.meaningPl || 'bez znaczenia'})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="chip-check">
+            <input type="checkbox" checked={resetOpposite} onChange={(e) => setResetOpposite(e.target.checked)} />
+            <span>Odkryj słowa po drugiej stronie granicy</span>
+          </label>
+          <div className="actions tight">
+            <button type="button" className="btn primary small" onClick={() => void handleApplyCutoffRule()}>
+              Zastosuj regułę
+            </button>
+            {hiddenCount > 0 && (
+              <>
+                <button type="button" className="btn small" onClick={() => void handleUnhideNext(5)}>
+                  Odkryj kolejne 5
+                </button>
+                <button type="button" className="btn small" onClick={() => void handleUnhideAll()}>
+                  Odkryj wszystkie ({hiddenCount})
+                </button>
+              </>
+            )}
+          </div>
+          {ruleStatus && <p className="notice small" role="status">{ruleStatus}</p>}
+        </div>
+      )}
+
+      {!showHideRules && ruleStatus && <p className="notice small" role="status">{ruleStatus}</p>}
+
       <div className="tabs" role="tablist">
         <button role="tab" aria-selected={tab === 'words'} className={tab === 'words' ? 'active' : ''}
-          onClick={() => switchTab('words')}>Słowa ({words.length})</button>
+          onClick={() => switchTab('words')}>Słowa ({words.length - hiddenCount}{hiddenCount > 0 ? ` / ${words.length}` : ''})</button>
         <button role="tab" aria-selected={tab === 'sentences'} className={tab === 'sentences' ? 'active' : ''}
           onClick={() => switchTab('sentences')}>Zdania ({sentences.length})</button>
       </div>
@@ -211,6 +326,11 @@ export function LibraryPage() {
       />
 
       <div className="filters-row">
+        <select aria-label="Widoczność" value={visibility} onChange={(e) => setVisibility(e.target.value as VisibilityFilter)}>
+          <option value="active">Widoczne: aktywne</option>
+          <option value="all">Widoczne: wszystkie</option>
+          <option value="hidden">Widoczne: tylko ukryte ({hiddenCount})</option>
+        </select>
         <select aria-label="Filtr HSK" value={hskFilter} onChange={(e) => setHskFilter(e.target.value)}>
           <option value="all">HSK: wszystkie</option>
           <option value="missing">HSK: brak</option>
@@ -225,15 +345,20 @@ export function LibraryPage() {
           <option value="all">Zestaw: wszystkie</option>
           {decks.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
         </select>
-        <select aria-label="Filtr opanowania" value={masteryFilter} onChange={(e) => setMasteryFilter(e.target.value as 'all' | Mastery)}>
+      </div>
+
+      <div className="filters-checks small">
+        <select
+          aria-label="Filtr opanowania"
+          className="compact-select"
+          value={masteryFilter}
+          onChange={(e) => setMasteryFilter(e.target.value as 'all' | Mastery)}
+        >
           <option value="all">Stan: wszystkie</option>
           {(Object.keys(MASTERY_LABELS) as Mastery[]).map((m) => (
             <option key={m} value={m}>{MASTERY_LABELS[m]}</option>
           ))}
         </select>
-      </div>
-
-      <div className="filters-checks small">
         <label className="chip-check">
           <input type="checkbox" checked={onlyDifficult} onChange={(e) => setOnlyDifficult(e.target.checked)} />
           <span>Tylko trudne</span>
@@ -243,7 +368,9 @@ export function LibraryPage() {
           <span>Tylko z brakami</span>
         </label>
         {hasFilters && <button type="button" className="link-btn small" onClick={resetFilters}>Wyczyść filtry</button>}
-        <span className="muted grow right-text">Wyniki: {total}</span>
+        <span className="muted grow right-text">
+          Wyniki: {total}{hiddenCount > 0 && visibility === 'active' ? ` (ukrytych: ${hiddenCount})` : ''}
+        </span>
       </div>
 
       {selectMode && (
@@ -256,6 +383,16 @@ export function LibraryPage() {
             <button type="button" className="btn small" onClick={() => setSelectedIds(new Set())} disabled={selectedIds.size === 0}>
               Odznacz
             </button>
+            {tab === 'words' && (
+              <>
+                <button type="button" className="btn small" onClick={() => void handleHideSelected(true)} disabled={selectedIds.size === 0}>
+                  Ukryj ({selectedIds.size})
+                </button>
+                <button type="button" className="btn small" onClick={() => void handleHideSelected(false)} disabled={selectedIds.size === 0}>
+                  Odkryj ({selectedIds.size})
+                </button>
+              </>
+            )}
             <button type="button" className="btn small danger" onClick={() => void handleDeleteSelected()} disabled={selectedIds.size === 0}>
               Usuń zaznaczone ({selectedIds.size})
             </button>
@@ -269,7 +406,7 @@ export function LibraryPage() {
             const p = pMap.get(wordKey(w.id));
             const sCount = sentenceCount.get(w.id) ?? 0;
             return (
-              <li key={w.id} className="list-row">
+              <li key={w.id} className={`list-row ${w.hidden ? 'is-hidden-row' : ''}`}>
                 {selectMode && (
                   <input
                     type="checkbox"
@@ -283,12 +420,32 @@ export function LibraryPage() {
                   <span className="hanzi-sm" lang="zh-CN">{w.hanzi}</span>
                   <span className="grow">
                     <span className="pinyin">{w.pinyin}</span> {w.meaningPl}
+                    {w.hidden && <span className="badge warn ml">ukryte</span>}
                     {w.topics.map((t) => <span key={t} className="badge ml">{t}</span>)}
                     {p?.difficult && <span className="badge warn ml">trudna</span>}
                     <MissingBadges fields={missingWordFields(w)} />
                   </span>
                   <span className="muted small">{sCount} zd.</span>
                 </Link>
+                {showHideRules && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    title={`Ukryj wszystkie słowa po „${w.hanzi}”`}
+                    onClick={() => void handleHideAfterWord(w.id, w.hanzi)}
+                  >
+                    Ukryj po tym
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn sm eye-btn"
+                  title={w.hidden ? `Odkryj słowo ${w.hanzi}` : `Ukryj słowo ${w.hanzi}`}
+                  aria-label={w.hidden ? `Odkryj słowo ${w.hanzi}` : `Ukryj słowo ${w.hanzi}`}
+                  onClick={() => void setWordsHidden(db, [w.id], !w.hidden)}
+                >
+                  {w.hidden ? '👁' : '🙈'}
+                </button>
                 <SpeakButton text={w.hanzi} label="" className="icon-btn sm" title={`Odtwórz wymowę: ${w.hanzi}`} />
                 <button
                   type="button"
@@ -309,7 +466,7 @@ export function LibraryPage() {
             const w = wordsById.get(s.wordId);
             const p = pMap.get(sentenceKey(s.id));
             return (
-              <li key={s.id} className="list-row">
+              <li key={s.id} className={`list-row ${w?.hidden ? 'is-hidden-row' : ''}`}>
                 {selectMode && (
                   <input
                     type="checkbox"
@@ -323,6 +480,7 @@ export function LibraryPage() {
                   <span className="grow">
                     <span className="hanzi-line" lang="zh-CN">{s.hanzi}</span>
                     <span className="small"> {s.translationPl}</span>
+                    {w?.hidden && <span className="badge warn ml">słowo ukryte</span>}
                     {p?.difficult && <span className="badge warn ml">trudne</span>}
                     <MissingBadges fields={missingSentenceFields(s)} />
                   </span>

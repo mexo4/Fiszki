@@ -19,6 +19,7 @@ export interface Word {
   hskLevel: number | null; // 1–9; null = poziom NIEZNANY (nie zgadujemy!)
   topics: string[]; // np. ["szkoła"]; pusta tablica = temat nieuzupełniony
   notes: string;
+  hidden?: boolean; // true = ukryte (pomijane w nauce i domyślnym widoku biblioteki)
   createdAt: number; // znacznik czasu (ms) – służy też do grupowania „wg kolejności dodania”
   updatedAt: number;
 }

@@ -87,4 +87,17 @@ describe('buildSessionCards', () => {
     const limited = buildSessionCards({ words, sentences, progress, mode: 'words', scope: { type: 'all' }, limit: 2 });
     expect(limited).toHaveLength(2);
   });
+
+  it('pomija ukryte słowa i ich zdania domyślnie, a uwzględnia przy includeHidden=true', () => {
+    const wordsWithHidden = [
+      makeWord('w1', '国', 1),
+      { ...makeWord('w2', '上', 1), hidden: true },
+    ];
+    const sents = [makeSentence('s1', 'w1', '中国。'), makeSentence('s2', 'w2', '上面。')];
+    const activeOnly = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'all' } });
+    expect(activeOnly.map((c) => c.wordId)).toEqual(['w1', 'w1']);
+
+    const withHidden = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, includeHidden: true });
+    expect(withHidden).toHaveLength(4);
+  });
 });

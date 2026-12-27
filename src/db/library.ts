@@ -124,6 +124,82 @@ export async function deleteSentencesBulk(db: FiszkiDB, ids: string[]): Promise<
   });
 }
 
+/** Ustawia flagę `hidden` dla wskazanych słów w jednej transakcji. */
+export async function setWordsHidden(db: FiszkiDB, ids: string[], hidden: boolean): Promise<number> {
+  if (ids.length === 0) return 0;
+  const uniqueIds = new Set(ids);
+  const now = Date.now();
+  return db.transaction('rw', db.words, async () => {
+    const words = await db.words.bulkGet([...uniqueIds]);
+    const toSave: Word[] = [];
+    for (const w of words) {
+      if (!w) continue;
+      if (Boolean(w.hidden) === hidden) continue;
+      toSave.push({ ...w, hidden, updatedAt: now });
+    }
+    if (toSave.length > 0) await db.words.bulkPut(toSave);
+    return toSave.length;
+  });
+}
+
+export type HideDirection = 'after' | 'before';
+
+/**
+ * Ogólna reguła ukrywania względem wybranego słowa granicznego (w kolejności dodania):
+ *  - 'after': ukrywa wszystkie słowa PO wskazanym słowie (np. po „国”),
+ *  - 'before': ukrywa wszystkie słowa PRZED wskazanym słowem.
+ * Gdy `resetOpposite` jest true, słowa po przeciwnej stronie granicy stają się widoczne.
+ */
+export async function applyHiddenCutoffRule(
+  db: FiszkiDB,
+  cutoffWordId: string,
+  direction: HideDirection,
+  resetOpposite = true,
+): Promise<{ hiddenTotal: number; visibleTotal: number }> {
+  return db.transaction('rw', db.words, async () => {
+    const all = await db.words.orderBy('createdAt').toArray();
+    const idx = all.findIndex((w) => w.id === cutoffWordId);
+    if (idx < 0) throw new ValidationError('Nie znaleziono wskazanego słowa granicznego.');
+
+    const now = Date.now();
+    const toSave: Word[] = [];
+    let hiddenTotal = 0;
+    let visibleTotal = 0;
+
+    for (let i = 0; i < all.length; i++) {
+      const w = all[i];
+      const inHiddenZone = direction === 'after' ? i > idx : i < idx;
+      let nextHidden = Boolean(w.hidden);
+      if (inHiddenZone) {
+        nextHidden = true;
+      } else if (resetOpposite) {
+        nextHidden = false;
+      }
+      if (nextHidden) hiddenTotal++;
+      else visibleTotal++;
+
+      if (Boolean(w.hidden) !== nextHidden) {
+        toSave.push({ ...w, hidden: nextHidden, updatedAt: now });
+      }
+    }
+    if (toSave.length > 0) await db.words.bulkPut(toSave);
+    return { hiddenTotal, visibleTotal };
+  });
+}
+
+/** Odkrywa kolejne N ukrytych słów (zaczynając od najwcześniej dodanych). */
+export async function unhideNextWords(db: FiszkiDB, count: number): Promise<number> {
+  if (count <= 0) return 0;
+  return db.transaction('rw', db.words, async () => {
+    const all = await db.words.orderBy('createdAt').toArray();
+    const targets = all.filter((w) => w.hidden).slice(0, count);
+    if (targets.length === 0) return 0;
+    const now = Date.now();
+    await db.words.bulkPut(targets.map((w) => ({ ...w, hidden: false, updatedAt: now })));
+    return targets.length;
+  });
+}
+
 export async function addSentence(
   db: FiszkiDB,
   wordId: string,

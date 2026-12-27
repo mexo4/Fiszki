@@ -191,6 +191,15 @@ body.in-study-session .container { max-width: 560px; padding: 0.75rem 1rem 1.5re
   border-bottom: 1px solid #262e4d; text-decoration: none; color: inherit; min-width: 0;
 }
 .list-item:hover { background: rgba(255, 255, 255, 0.04); border-radius: 8px; }
+.is-hidden-row { opacity: 0.6; }
+.eye-btn { color: var(--muted); font-size: 0.95rem; }
+.eye-btn:hover { color: var(--fg); }
+.rule-panel { border-color: var(--accent-soft); background: var(--surface-deep); animation: slideDown 0.22s var(--ease-spring) both; }
+.compact-select {
+  font: inherit; font-size: 0.86rem; padding: 0.28rem 0.5rem;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-deep); color: var(--fg);
+}
 .del-btn { color: var(--muted); font-size: 1rem; }
 .del-btn:hover { color: var(--danger-fg); background: var(--danger-bg); }
 .row-check { width: 18px; height: 18px; accent-color: var(--accent); flex-shrink: 0; cursor: pointer; }

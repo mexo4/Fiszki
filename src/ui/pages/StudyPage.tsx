@@ -47,6 +47,7 @@ export function StudyPage() {
   const [limit, setLimit] = useState('');
   const [shuffle, setShuffle] = useState(true);
   const [onlyNotMastered, setOnlyNotMastered] = useState(false);
+  const [includeHidden, setIncludeHidden] = useState(false);
   const [autoRelapse, setAutoRelapse] = useState(true);
 
   // Stan aktywnej sesji i rund
@@ -122,6 +123,7 @@ export function StudyPage() {
       shuffle,
       limit: limit.trim() ? Math.max(1, Number(limit)) : null,
       onlyNotMastered,
+      includeHidden,
     });
     if (cards.length === 0) {
       setConfigError('Brak fiszek spełniających wybrane kryteria.');
@@ -130,7 +132,7 @@ export function StudyPage() {
     setConfigError('');
     setLocalProgress(new Map(library.pMap));
     beginQueue(cards, true);
-  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, beginQueue]);
+  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, includeHidden, beginQueue]);
 
   useEffect(() => {
     if (!library || didAutoStart.current || !autoStartMode) return;
@@ -274,6 +276,9 @@ export function StudyPage() {
 
   if (!library) return <p className="muted">Ładowanie…</p>;
 
+  const activeWordsCount = (library?.words ?? []).filter((w) => !w.hidden).length;
+  const hiddenWordsCount = (library?.words.length ?? 0) - activeWordsCount;
+
   // === WIDOK 5: KONFIGURACJA SESJI ===
   if (phase === 'config') {
     return (
@@ -299,7 +304,9 @@ export function StudyPage() {
 
             <label>Zakres
               <select value={scopeType} onChange={(e) => setScopeType(e.target.value as typeof scopeType)}>
-                <option value="all">Cała biblioteka ({library.words.length} słów, {library.sentences.length} zdań)</option>
+                <option value="all">
+                  Cała biblioteka ({activeWordsCount} aktywnych{hiddenWordsCount > 0 ? `, ${hiddenWordsCount} ukrytych` : ''}, {library.sentences.length} zdań)
+                </option>
                 <option value="deck">Wybrany zestaw</option>
                 <option value="hsk">Poziom HSK</option>
                 <option value="topic">Temat</option>
@@ -362,6 +369,12 @@ export function StudyPage() {
               <input type="checkbox" checked={onlyNotMastered} onChange={(e) => setOnlyNotMastered(e.target.checked)} />
               <span>Pomiń fiszki już opanowane</span>
             </label>
+            {hiddenWordsCount > 0 && (
+              <label className="chip-check">
+                <input type="checkbox" checked={includeHidden} onChange={(e) => setIncludeHidden(e.target.checked)} />
+                <span>Uwzględnij ukryte słowa ({hiddenWordsCount})</span>
+              </label>
+            )}
 
             {configError && <p className="error" role="alert">{configError}</p>}
             <div className="actions">

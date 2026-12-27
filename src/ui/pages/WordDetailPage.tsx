@@ -3,8 +3,8 @@ import { Link, useNavigate, useParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import {
-  addSentence, deleteSentence, deleteWord, getWordWithSentences, missingSentenceFields,
-  missingWordFields, updateSentence,
+  addSentence, applyHiddenCutoffRule, deleteSentence, deleteWord, getWordWithSentences, missingSentenceFields,
+  missingWordFields, setWordsHidden, updateSentence,
 } from '../../db/library';
 import { addWordsToDeck, decksOfWord, removeWordFromDeck } from '../../db/decks';
 import { setDifficult } from '../../db/progress';
@@ -40,6 +40,7 @@ export function WordDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [hideMessage, setHideMessage] = useState('');
 
   const data = useLiveQuery(async () => {
     const ws = await getWordWithSentences(db, id);
@@ -82,6 +83,11 @@ export function WordDetailPage() {
     }
   }
 
+  async function handleHideAfterThis() {
+    const res = await applyHiddenCutoffRule(db, word.id, 'after', true);
+    setHideMessage(`Ustawiono granicę na „${word.hanzi}”: widocznych ${res.visibleTotal}, ukrytych ${res.hiddenTotal}.`);
+  }
+
   return (
     <section>
       <p><Link to="/biblioteka">← Biblioteka</Link></p>
@@ -98,6 +104,7 @@ export function WordDetailPage() {
         <div className="meta">
           <span className="badge">{word.hskLevel ? `HSK ${word.hskLevel}` : 'HSK: nieznany'}</span>
           {word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
+          {word.hidden && <span className="badge warn">ukryte</span>}
           <ProgressInfo progress={progress[0]} />
           <MissingBadges fields={missingWordFields(word)} />
         </div>
@@ -130,9 +137,25 @@ export function WordDetailPage() {
           >
             {progress[0]?.difficult ? '★ Zdejmij „trudna”' : '☆ Oznacz jako trudną'}
           </button>
+          <button
+            className="btn small"
+            type="button"
+            onClick={() => void setWordsHidden(db, [word.id], !word.hidden)}
+          >
+            {word.hidden ? 'Odkryj słowo' : 'Ukryj słowo'}
+          </button>
+          <button
+            className="btn small"
+            type="button"
+            onClick={() => void handleHideAfterThis()}
+            title="Odkrywa słowa do tego miejsca i ukrywa wszystkie dalsze"
+          >
+            Ukryj wszystkie po tym
+          </button>
           <Link className="btn small" to={`/slowo/${word.id}/edytuj`}>Edytuj słowo</Link>
           <button className="btn small danger" onClick={handleDeleteWord}>Usuń słowo</button>
         </div>
+        {hideMessage && <p className="notice small" role="status">{hideMessage}</p>}
       </div>
 
       <h2>Zdania ({sentences.length})</h2>

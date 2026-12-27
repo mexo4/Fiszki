@@ -43,7 +43,9 @@ export function HomePage() {
 
   if (!data) return <p className="muted">Ładowanie…</p>;
 
-  const previewList = data.words.slice(0, 10);
+  const activeWords = data.words.filter((w) => !w.hidden);
+  const hiddenCount = data.words.length - activeWords.length;
+  const previewList = (activeWords.length > 0 ? activeWords : data.words).slice(0, 10);
   const safeIdx = previewList.length ? previewIdx % previewList.length : 0;
   const previewWord = previewList[safeIdx];
 
@@ -145,7 +147,7 @@ export function HomePage() {
       <div className="home-heading">
         <h1>Fiszki 中文</h1>
         <p className="home-meta">
-          {data.words.length} słów <span className="sep">|</span> {data.sentences} zdań <span className="sep">|</span> {pluralDecks(data.decks)}
+          {activeWords.length} słów{hiddenCount > 0 ? ` (${hiddenCount} ukrytych)` : ''} <span className="sep">|</span> {data.sentences} zdań <span className="sep">|</span> {pluralDecks(data.decks)}
         </p>
       </div>
 

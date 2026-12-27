@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FiszkiDB } from './database';
 import {
-  addSentence, addWord, deleteSentence, deleteWord, findPotentialDuplicates,
-  getWordWithSentences, missingSentenceFields, missingWordFields, updateSentence, ValidationError,
+  addSentence, addWord, applyHiddenCutoffRule, deleteSentence, deleteWord, findPotentialDuplicates,
+  getWordWithSentences, missingSentenceFields, missingWordFields, setWordsHidden, unhideNextWords,
+  updateSentence, ValidationError,
 } from './library';
 import { addWordsToDeck, createDeck, decksOfWord, deleteDeck, removeWordFromDeck, wordIdsInDeck } from './decks';
 import { getProgress, recordAnswer, setDifficult } from './progress';
@@ -217,5 +218,38 @@ describe('dane przykładowe', () => {
   it('pusta biblioteka: zapytania zwracają puste wyniki bez błędów', async () => {
     expect(await db.words.toArray()).toEqual([]);
     expect(await getWordWithSentences(db, 'cokolwiek')).toBeNull();
+  });
+});
+
+describe('ukrywanie słów – ogólna reguła', () => {
+  it('ukrywa słowa PO lub PRZED dowolnym słowem granicznym i pozwala odkrywać kolejne', async () => {
+    const w1 = await addWord(db, { hanzi: '中' }, 1);
+    const w2 = await addWord(db, { hanzi: '国' }, 2);
+    const w3 = await addWord(db, { hanzi: '上' }, 3);
+    const w4 = await addWord(db, { hanzi: '下' }, 4);
+
+    // Ukryj wszystko po 国 (w1, w2 widoczne; w3, w4 ukryte)
+    const r1 = await applyHiddenCutoffRule(db, w2.id, 'after', true);
+    expect(r1).toEqual({ visibleTotal: 2, hiddenTotal: 2 });
+    expect((await db.words.get(w1.id))?.hidden).toBeFalsy();
+    expect((await db.words.get(w2.id))?.hidden).toBeFalsy();
+    expect((await db.words.get(w3.id))?.hidden).toBe(true);
+    expect((await db.words.get(w4.id))?.hidden).toBe(true);
+
+    // Odkryj kolejne 1 słowo (w3 wraca, w4 dalej ukryte)
+    expect(await unhideNextWords(db, 1)).toBe(1);
+    expect((await db.words.get(w3.id))?.hidden).toBe(false);
+    expect((await db.words.get(w4.id))?.hidden).toBe(true);
+
+    // Ukryj wszystko przed w2 bez odkrywania w4 (resetOpposite=false)
+    const r2 = await applyHiddenCutoffRule(db, w2.id, 'before', false);
+    expect(r2).toEqual({ visibleTotal: 2, hiddenTotal: 2 });
+    expect((await db.words.get(w1.id))?.hidden).toBe(true);
+    expect((await db.words.get(w4.id))?.hidden).toBe(true);
+
+    // Pojedyncze odkrycie
+    await setWordsHidden(db, [w1.id, w4.id], false);
+    expect((await db.words.get(w1.id))?.hidden).toBe(false);
+    expect((await db.words.get(w4.id))?.hidden).toBe(false);
   });
 });

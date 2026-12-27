@@ -39,6 +39,7 @@ export interface BuildSessionOptions {
   shuffle?: boolean;
   limit?: number | null; // null/undefined = bez limitu
   onlyNotMastered?: boolean;
+  includeHidden?: boolean; // domyślnie false: ukryte słowa (i ich zdania) są pomijane
   rng?: () => number; // wstrzykiwalny generator do deterministycznych testów
 }
 
@@ -84,10 +85,12 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
     shuffle = true,
     limit = null,
     onlyNotMastered = false,
+    includeHidden = false,
     rng = Math.random,
   } = options;
 
-  const scopedWords = filterWordsByScope(words, scope);
+  const baseWords = includeHidden ? words : words.filter((w) => !w.hidden);
+  const scopedWords = filterWordsByScope(baseWords, scope);
   const wordsById = new Map(scopedWords.map((w) => [w.id, w]));
 
   const sentencesByWord = new Map<string, Sentence[]>();
