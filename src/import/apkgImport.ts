@@ -214,6 +214,7 @@ export async function parseApkgBytes(
 
     // Dopasuj każde zdanie do jednego lub kilku słów z limitem 2 zdań na słowo!
     const allKnownWords = [...new Set([...existingSet, ...seenWords])];
+    const knownWordSet = new Set(allKnownWords);
     const links = assignSentenceLinks(
       rawSentences.map((s) => ({ hanzi: s.hanzi, explicitParents: s.parentCandidates })),
       allKnownWords,
@@ -224,12 +225,17 @@ export async function parseApkgBytes(
     for (let idx = 0; idx < rawSentences.length; idx++) {
       const s = rawSentences[idx];
       const linkedWords = links[idx] ?? [];
-      const parentWordHanzi = linkedWords[0] ?? s.parentCandidates[0] ?? '';
-      const missingParent = linkedWords.length === 0;
+      const hasExistingMatch =
+        s.parentCandidates.some((p) => knownWordSet.has(p)) ||
+        allKnownWords.some((w) => w.length > 0 && s.hanzi.includes(w));
+      const cappedOut = linkedWords.length === 0 && hasExistingMatch;
+      const missingParent = linkedWords.length === 0 && !cappedOut;
+      const parentWordHanzi = linkedWords[0] ?? (cappedOut ? '' : (s.parentCandidates[0] ?? ''));
       const warnings: string[] = [];
       if (!s.pinyin) warnings.push('brak pinyinu');
       if (!s.translationPl) warnings.push('brak tłumaczenia');
-      if (missingParent) warnings.push(parentWordHanzi ? `nie znaleziono słowa „${parentWordHanzi}”` : 'brak powiązanego słowa');
+      if (cappedOut) warnings.push(`pominięte: limit ${MAX_AUTO_SENTENCES_PER_WORD} zdań na słowo`);
+      else if (missingParent) warnings.push(parentWordHanzi ? `nie znaleziono słowa „${parentWordHanzi}”` : 'brak powiązanego słowa');
 
       sentences.push({
         rowNumber: s.rowNumber,
@@ -240,6 +246,7 @@ export async function parseApkgBytes(
         translationPl: s.translationPl,
         notes: s.notes,
         missingParent,
+        cappedOut,
         warnings,
       });
     }

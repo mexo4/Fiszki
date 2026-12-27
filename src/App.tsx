@@ -14,10 +14,10 @@ import { ImportPage } from './ui/pages/ImportPage';
 import { SettingsPage } from './ui/pages/SettingsPage';
 
 function AppLayout() {
-  // Cicha auto-synchronizacja w tle przy uruchomieniu aplikacji (jeśli skonfigurowana).
+  // Cicha auto-synchronizacja w tle przy uruchomieniu aplikacji (wystarczy sam token).
   useEffect(() => {
     const s = loadSettings();
-    if (!s.syncAuto || !s.syncToken.trim() || !s.syncGistId.trim() || !navigator.onLine) return;
+    if (!s.syncAuto || !s.syncToken.trim() || !navigator.onLine) return;
     void syncWithGist(db, s.syncToken, s.syncGistId)
       .then((res) => {
         const latest = loadSettings();

@@ -1,5 +1,8 @@
 import type { FiszkiDB } from './database';
 import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
+import { cleanEnglishMeaning, countChineseChars, loadHskDict, lookupWordSync } from '../autofill/dict';
+import { detectTopics } from '../autofill/topics';
+import { stripTones } from '../model/search';
 import { newId } from '../model/id';
 
 /**
@@ -302,37 +305,134 @@ export async function sentencesOfWord(db: FiszkiDB, wordId: string): Promise<Sen
 }
 
 /**
- * Automatycznie łączy istniejące zdania z pasującymi słowami w bibliotece,
- * z limitem maksymalnie `maxPerWord` (domyślnie 2) zdań na jedno słowo.
- * Jedno zdanie może być powiązane z wieloma słowami (bez duplikowania fiszki zdania).
+ * Naprawia i łączy istniejącą bibliotekę (szczególnie po wcześniejszych importach):
+ *  1) zamienia błędnie zaimportowane długie zdania-słowa (≥ 5 znaków chińskich, np. „她把我当作好朋友”)
+ *     w pełnoprawne zdania połączone ze słowami (np. „当作”),
+ *  2) uzupełnia brakujące/zdublowane znaczenia (np. „当作 → dàng zuò”) ze słownika offline HSK,
+ *  3) łączy zdania z pasującymi słowami (z limitem `maxPerWord`, domyślnie 2 zdania na słowo).
  */
 export async function autoLinkSentencesToWords(
   db: FiszkiDB,
   maxPerWord = 2,
-): Promise<{ linkedPairs: number; updatedSentences: number }> {
-  return db.transaction('rw', [db.words, db.sentences], async () => {
-    const [words, sentences] = await Promise.all([
+): Promise<{ linkedPairs: number; updatedSentences: number; convertedToSentences: number; fixedMeanings: number }> {
+  await loadHskDict().catch(() => {});
+  return db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.deckItems], async () => {
+    const [rawWords, rawSentences] = await Promise.all([
       db.words.orderBy('createdAt').toArray(),
       db.sentences.orderBy('createdAt').toArray(),
     ]);
+    const now = Date.now();
+    let convertedToSentences = 0;
+    let fixedMeanings = 0;
+
+    // Krok 1: sprawdź słowa o ≥ 5 znakach chińskich (bez własnych zdań), które pasują do istniejących krótszych słów.
+    const shortWords = rawWords.filter((w) => countChineseChars(w.hanzi) > 0 && countChineseChars(w.hanzi) <= 4);
+    const shortSorted = [...shortWords].sort((a, b) => b.hanzi.length - a.hanzi.length);
+    const wordIdsHavingChildren = new Set<string>();
+    for (const s of rawSentences) for (const wid of sentenceWordIds(s)) wordIdsHavingChildren.add(wid);
+
+    const existingSentHanzi = new Set(rawSentences.map((s) => s.hanzi.trim()));
+    const wordsToDelete: string[] = [];
+    const newSentences: Sentence[] = [];
+    const remainingWords: Word[] = [];
+
+    for (const w of rawWords) {
+      const zhLen = countChineseChars(w.hanzi);
+      const canConvert = zhLen >= 5 && !wordIdsHavingChildren.has(w.id);
+      const matchingParents = canConvert ? shortSorted.filter((sw) => w.hanzi.includes(sw.hanzi)) : [];
+      if (canConvert && matchingParents.length > 0) {
+        wordsToDelete.push(w.id);
+        if (!existingSentHanzi.has(w.hanzi.trim())) {
+          existingSentHanzi.add(w.hanzi.trim());
+          newSentences.push({
+            id: newId(),
+            wordId: matchingParents[0].id,
+            wordIds: [matchingParents[0].id],
+            hanzi: w.hanzi,
+            pinyin: w.pinyin,
+            translationPl: w.meaningPl,
+            notes: w.notes,
+            createdAt: w.createdAt,
+            updatedAt: now,
+          });
+        }
+        convertedToSentences++;
+      } else {
+        remainingWords.push(w);
+      }
+    }
+
+    if (wordsToDelete.length > 0) {
+      const keys = wordsToDelete.map(wordKey);
+      await db.progress.bulkDelete(keys);
+      await db.reviews.where('cardKey').anyOf(keys).delete();
+      await db.deckItems.where('wordId').anyOf(wordsToDelete).delete();
+      await db.words.bulkDelete(wordsToDelete);
+    }
+    if (newSentences.length > 0) {
+      await db.sentences.bulkAdd(newSentences);
+    }
+
+    // Krok 2: napraw puste, „pinyinowe” (当作 → dàng zuò) oraz prefiksowe (真 → zhēn - really) znaczenia.
+    const wordsToUpdate: Word[] = [];
+    for (const w of remainingWords) {
+      let nextMeaning = w.meaningPl;
+      let nextHsk = w.hskLevel;
+      let nextTopics = w.topics;
+      let changed = false;
+
+      // Usuń zdublowany prefiks pinyinu z początku znaczenia (np. „zhēn - really” → „really”).
+      if (nextMeaning && w.pinyin) {
+        const dashSplit = nextMeaning.match(/^([^\-\–—]{1,40}?)\s*[\-\–—]\s*(.+)$/);
+        if (dashSplit && stripTones(dashSplit[1]) === stripTones(w.pinyin)) {
+          nextMeaning = dashSplit[2].trim();
+          changed = true;
+        }
+      }
+
+      const meaningIsPinyin = Boolean(nextMeaning && w.pinyin && stripTones(nextMeaning) === stripTones(w.pinyin));
+      if (!nextMeaning || meaningIsPinyin) {
+        const hit = lookupWordSync(w.hanzi);
+        if (hit.meaningsEn.length > 0) {
+          const filledMeaning = hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
+          if (filledMeaning) {
+            nextMeaning = filledMeaning;
+            nextHsk = nextHsk ?? hit.hskLevel;
+            nextTopics = nextTopics.length > 0 ? nextTopics : detectTopics(w.hanzi, hit.meaningsEn.slice(0, 2));
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        wordsToUpdate.push({
+          ...w,
+          meaningPl: nextMeaning,
+          hskLevel: nextHsk,
+          topics: nextTopics,
+          updatedAt: now,
+        });
+        fixedMeanings++;
+      }
+    }
+    if (wordsToUpdate.length > 0) await db.words.bulkPut(wordsToUpdate);
+
+    // Krok 3: połącz zdania z pasującymi słowami (limit maxPerWord = 2 na słowo!).
+    const allSentences = [...rawSentences, ...newSentences];
     const countPerWord = new Map<string, number>();
-    for (const s of sentences) {
+    for (const s of allSentences) {
       for (const wid of sentenceWordIds(s)) {
         countPerWord.set(wid, (countPerWord.get(wid) ?? 0) + 1);
       }
     }
 
-    // Najpierw dłuższe (bardziej konkretne) słowa, potem krótsze.
-    const sortedWords = [...words].sort((a, b) => b.hanzi.length - a.hanzi.length);
+    const sortedWords = [...remainingWords].sort((a, b) => b.hanzi.length - a.hanzi.length);
     const toSave: Sentence[] = [];
     let linkedPairs = 0;
-    const now = Date.now();
 
-    for (const s of sentences) {
+    for (const s of allSentences) {
       const currentIds = new Set(sentenceWordIds(s));
       let changed = false;
-
-      // Preferuj słowa, które mają jeszcze 0 zdań, potem 1 (do limitu `maxPerWord`).
       const matching = sortedWords
         .filter((w) => !currentIds.has(w.id) && w.hanzi.length > 0 && s.hanzi.includes(w.hanzi))
         .sort((a, b) => (countPerWord.get(a.id) ?? 0) - (countPerWord.get(b.id) ?? 0));
@@ -352,7 +452,7 @@ export async function autoLinkSentencesToWords(
     }
 
     if (toSave.length > 0) await db.sentences.bulkPut(toSave);
-    return { linkedPairs, updatedSentences: toSave.length };
+    return { linkedPairs, updatedSentences: toSave.length, convertedToSentences, fixedMeanings };
   });
 }
 

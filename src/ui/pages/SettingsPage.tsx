@@ -102,8 +102,8 @@ export function SettingsPage() {
       <div className="card form">
         <h2>Synchronizacja (komputer ↔ telefon)</h2>
         <p className="muted small">
-          Darmowa, prywatna synchronizacja przez <strong>sekretny GitHub Gist</strong> (bez własnego serwera).
-          Wklej token GitHub z uprawnieniem wyłącznie <code>gist</code>. Przy pierwszym kliknięciu aplikacja utworzy prywatny Gist i poda jego ID — wpisz ten sam token i ID na telefonie.{' '}
+          Darmowa, prywatna synchronizacja przez <strong>sekretny GitHub Gist</strong>.
+          Wystarczy wkleić <strong>sam Token GitHub</strong> (z uprawnieniem <code>gist</code>) na komputerze i telefonie — aplikacja sama odnajdzie Twój plik synchronizacji.{' '}
           <a
             href="https://github.com/settings/tokens/new?scopes=gist&description=Fiszki+Chinski"
             target="_blank"
@@ -121,11 +121,11 @@ export function SettingsPage() {
             autoComplete="off"
           />
         </label>
-        <label>ID Gista (zostaw puste, żeby utworzyć nowy)
+        <label>ID Gista (opcjonalne — wykrywane automatycznie)
           <div className="input-with-action">
             <input
               className="grow"
-              placeholder="automatycznie po pierwszej synchronizacji"
+              placeholder="wykryje się samo po kliknięciu Synchronizuj"
               value={settings.syncGistId}
               onChange={(e) => updateSetting('syncGistId', e.target.value)}
             />
@@ -162,6 +162,7 @@ export function SettingsPage() {
             Udostępnij plik na telefon
           </button>
         </div>
+        {status && <p className={status.startsWith('Błąd') ? 'notice warn small' : 'notice small'} role="status">{status}</p>}
       </div>
 
       <div className="card form">

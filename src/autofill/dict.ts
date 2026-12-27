@@ -22,12 +22,29 @@ export interface OfflineWordLookup {
 let dictPromise: Promise<HskDict> | null = null;
 let loadedDict: HskDict | null = null;
 
+/** Liczy liczbę znaków chińskich (hanzi) w tekście. */
+export function countChineseChars(text: string): number {
+  return (text.match(/[\u3400-\u9fff]/g) ?? []).length;
+}
+
 /** Sprawdza, czy tekst zawiera przynajmniej jeden znak chiński. */
 export function hasChinese(text: string): boolean {
   return /[\u3400-\u9fff]/.test(text);
 }
 
-/** Ładuje słownik HSK z `public/data/hsk.json` (raz na sesję). */
+/** Zwraca pinyin z oznaczeniem tonów dla słowa lub zdania (100% offline).
+ *  Jeśli tekst jest głównie niechiński (np. długa notatka po polsku), zwraca pusty ciąg. */
+export function generatePinyin(text: string): string {
+  const clean = text.trim();
+  const zhCount = countChineseChars(clean);
+  if (!clean || zhCount === 0) return '';
+  const nonSpaceLen = clean.replace(/\s+/g, '').length;
+  if (nonSpaceLen > 20 && zhCount / nonSpaceLen < 0.25) return '';
+  return pinyin(clean, { toneType: 'symbol', nonZh: 'consecutive' })
+    .replace(/\s+([，。！？；：、,.!?;:])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 export function loadHskDict(): Promise<HskDict> {
   if (loadedDict) return Promise.resolve(loadedDict);
   if (!dictPromise) {
@@ -50,16 +67,6 @@ export function loadHskDict(): Promise<HskDict> {
 export function setHskDictForTest(dict: HskDict | null): void {
   loadedDict = dict;
   dictPromise = dict ? Promise.resolve(dict) : null;
-}
-
-/** Zwraca pinyin z oznaczeniem tonów dla słowa lub zdania (100% offline). */
-export function generatePinyin(text: string): string {
-  const clean = text.trim();
-  if (!clean || !hasChinese(clean)) return '';
-  return pinyin(clean, { toneType: 'symbol', nonZh: 'consecutive' })
-    .replace(/\s+([，。！？；：、,.!?;:])/g, '$1')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
 }
 
 /** Wyszukuje hasło synchronicznie w już załadowanym słowniku HSK + liczy pinyin. */

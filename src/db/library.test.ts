@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FiszkiDB } from './database';
 import {
@@ -5,6 +6,7 @@ import {
   findPotentialDuplicates, getWordWithSentences, missingSentenceFields, missingWordFields,
   sentencesOfWord, setWordsHidden, unhideNextWords, updateSentence, ValidationError,
 } from './library';
+import { setHskDictForTest } from '../autofill/dict';
 import { addWordsToDeck, createDeck, decksOfWord, deleteDeck, removeWordFromDeck, wordIdsInDeck } from './decks';
 import { getProgress, recordAnswer, setDifficult } from './progress';
 import { loadSampleData } from './seed';
@@ -269,5 +271,38 @@ describe('wielokrotne powiązania zdań i limit 2 na słowo', () => {
     await deleteWord(db, w1.id);
     expect(await db.sentences.get(s1.id)).toBeDefined();
     expect((await db.sentences.get(s1.id))?.wordId).toBe(w2.id);
+  });
+
+  it('autoLinkSentencesToWords naprawia też wcześniej źle zaimportowane zdania-jako-słowa i pinyinowe znaczenia', async () => {
+    const hsk = JSON.parse(fs.readFileSync('public/data/hsk.json', 'utf8'));
+    setHskDictForTest(hsk);
+    try {
+      const dangzuo = await addWord(db, { hanzi: '当作', pinyin: 'dàng zuò', meaningPl: 'dàng zuò' });
+      const zhen = await addWord(db, { hanzi: '真', pinyin: 'zhēn', meaningPl: 'zhēn - really' });
+      // Zdanie bez kropki wcześniej błędnie zapisane jako słowo:
+      const misclassified = await addWord(db, {
+        hanzi: '她把我当作好朋友',
+        pinyin: 'tā bǎ wǒ dàng zuò hǎo péng yǒu',
+        meaningPl: 'She thinks of me as her best friend.',
+      });
+
+      const res = await autoLinkSentencesToWords(db, 2);
+      expect(res.convertedToSentences).toBe(1);
+      expect(res.fixedMeanings).toBe(2);
+
+      // Błędne „słowo” zostało zamienione w zdanie podpięte do 当作:
+      expect(await db.words.get(misclassified.id)).toBeUndefined();
+      const sents = await sentencesOfWord(db, dangzuo.id);
+      expect(sents).toHaveLength(1);
+      expect(sents[0].hanzi).toBe('她把我当作好朋友');
+      expect(sents[0].translationPl).toBe('She thinks of me as her best friend.');
+
+      // Znaczenia 当作 i 真 zostały naprawione:
+      expect((await db.words.get(dangzuo.id))?.meaningPl).not.toBe('dàng zuò');
+      expect((await db.words.get(dangzuo.id))?.meaningPl.length).toBeGreaterThan(3);
+      expect((await db.words.get(zhen.id))?.meaningPl).toBe('really');
+    } finally {
+      setHskDictForTest(null);
+    }
   });
 });

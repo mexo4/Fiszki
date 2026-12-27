@@ -75,6 +75,21 @@ export function StudyPage() {
   const [configError, setConfigError] = useState('');
   const [savedSession, setSavedSession] = useState<SavedStudySession | null>(() => loadActiveSession());
 
+  // Gest przesuwania (swipe w lewo = Nie umiem, w prawo = Umiem)
+  const [dragX, setDragX] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [flyOut, setFlyOut] = useState<'left' | 'right' | null>(null);
+  const swipeTimer = useRef<number | null>(null);
+  const pointerRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startTime: number;
+    isHorizontal: boolean;
+    moved: boolean;
+  }>({ active: false, pointerId: -1, startX: 0, startY: 0, startTime: 0, isHorizontal: false, moved: false });
+
   const library = useLiveQuery(async () => {
     const [libraries, words, sentences, decks, deckItems, pMap] = await Promise.all([
       listLibraries(db),
@@ -169,6 +184,9 @@ export function StudyPage() {
     setQueue(cards);
     setIndex(0);
     setFlipped(false);
+    setDragX(0);
+    setIsDragging(false);
+    setFlyOut(null);
     setRoundAnswers([]);
     setPhase('session');
   }, [persistSessionSnapshot, shuffle, autoRelapse]);
@@ -487,6 +505,82 @@ export function StudyPage() {
     });
   }, [currentCard, localProgress]);
 
+  const triggerAnimatedGrade = useCallback((result: ReviewResult) => {
+    if (flyOut) return;
+    setIsDragging(false);
+    setDragX(0);
+    setFlyOut(result === 'known' ? 'right' : 'left');
+    if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
+    swipeTimer.current = window.setTimeout(() => {
+      setFlyOut(null);
+      void handleGrade(result);
+    }, 220);
+  }, [flyOut, handleGrade]);
+
+  useEffect(() => {
+    return () => {
+      if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
+    };
+  }, []);
+
+  function onCardPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (flyOut) return;
+    if ((e.target as HTMLElement).closest('button, a')) return;
+    pointerRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startTime: Date.now(),
+      isHorizontal: false,
+      moved: false,
+    };
+  }
+
+  function onCardPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const p = pointerRef.current;
+    if (!p.active || p.pointerId !== e.pointerId) return;
+    const dx = e.clientX - p.startX;
+    const dy = e.clientY - p.startY;
+    if (!p.isHorizontal) {
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+        p.isHorizontal = true;
+        p.moved = true;
+        setIsDragging(true);
+        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+      } else if (Math.abs(dy) > 12) {
+        p.active = false;
+        return;
+      }
+    }
+    if (p.isHorizontal) {
+      setDragX(dx);
+    }
+  }
+
+  function onCardPointerEnd(e: React.PointerEvent<HTMLDivElement>) {
+    const p = pointerRef.current;
+    if (!p.active || p.pointerId !== e.pointerId) return;
+    p.active = false;
+    const dx = e.clientX - p.startX;
+    const dy = e.clientY - p.startY;
+
+    if (p.isHorizontal) {
+      const elapsed = Math.max(1, Date.now() - p.startTime);
+      const velocity = Math.abs(dx) / elapsed;
+      if (dx >= 85 || (dx >= 45 && velocity > 0.45)) {
+        triggerAnimatedGrade('known');
+      } else if (dx <= -85 || (dx <= -45 && velocity > 0.45)) {
+        triggerAnimatedGrade('unknown');
+      } else {
+        setIsDragging(false);
+        setDragX(0);
+      }
+    } else if (Math.hypot(dx, dy) < 10) {
+      setFlipped((f) => !f);
+    }
+  }
+
   useEffect(() => {
     if (phase !== 'session') return;
     function onKeyDown(e: KeyboardEvent) {
@@ -494,17 +588,17 @@ export function StudyPage() {
       if (e.code === 'Space') {
         e.preventDefault();
         setFlipped((f) => !f);
-      } else if (flipped && e.key === '1') {
-        void handleGrade('unknown');
-      } else if (flipped && e.key === '2') {
-        void handleGrade('known');
+      } else if (flipped && (e.key === '1' || e.key === 'ArrowLeft')) {
+        triggerAnimatedGrade('unknown');
+      } else if (flipped && (e.key === '2' || e.key === 'ArrowRight')) {
+        triggerAnimatedGrade('known');
       } else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
         void handleUndo();
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, flipped, handleGrade, handleUndo]);
+  }, [phase, flipped, triggerAnimatedGrade, handleUndo]);
 
   function toggleLibrarySelection(libId: string) {
     setSelectedLibraryIds((prev) =>
@@ -715,98 +809,144 @@ export function StudyPage() {
         )}
 
         <div className="q-pills">
-          <span key={`u-${unknownPillCount}`} className="q-pill orange pill-pop" title="Nie umiem w tej rundzie">{unknownPillCount}</span>
-          <span key={`k-${knownPillCount}`} className="q-pill green pill-pop" title="Umiem w tej sesji (nie wrócą już)">{knownPillCount}</span>
+          <span
+            key={`u-${unknownPillCount}`}
+            className={`q-pill orange pill-pop ${dragX < -24 || flyOut === 'left' ? 'pill-glow' : ''}`}
+            title="Nie umiem w tej rundzie"
+          >
+            {unknownPillCount}
+          </span>
+          <span
+            key={`k-${knownPillCount}`}
+            className={`q-pill green pill-pop ${dragX > 24 || flyOut === 'right' ? 'pill-glow' : ''}`}
+            title="Umiem w tej sesji (nie wrócą już)"
+          >
+            {knownPillCount}
+          </span>
         </div>
 
         <div
           key={`${round}-${index}-${currentCard.cardKey}`}
-          className={`q-scene card-enter ${flipped ? 'is-flipped' : ''}`}
-          role="button"
-          tabIndex={0}
-          aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
-          onClick={() => setFlipped((f) => !f)}
-          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
+          className={`q-swipe-wrap ${flyOut ? `fly-${flyOut}` : ''}`}
+          style={
+            flyOut
+              ? undefined
+              : {
+                  transform: `translate3d(${dragX}px, 0, 0) rotate(${dragX * 0.045}deg)`,
+                  transition: isDragging ? 'none' : 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)',
+                }
+          }
+          onPointerDown={onCardPointerDown}
+          onPointerMove={onCardPointerMove}
+          onPointerUp={onCardPointerEnd}
+          onPointerCancel={onCardPointerEnd}
         >
-          <div className="flip-inner">
-            <div className="q-card flip-face flip-front">
-              <div className="q-card-tools">
-                <SpeakButton
-                  text={textToSpeak}
-                  label=""
-                  className="icon-btn"
-                  title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
-                />
-                <button
-                  type="button"
-                  className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
-                  aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
-                  title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
-                  onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
-                >
-                  {currentProgress?.difficult ? '★' : '☆'}
-                </button>
-              </div>
-              <div className="q-card-center">
-                <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
-                  {textToSpeak}
-                </div>
-              </div>
-              <div className="q-card-foot small muted">
-                {isSentence ? 'ZDANIE' : 'SŁOWO'}
-              </div>
+          {(dragX > 16 || flyOut === 'right') && (
+            <div
+              className="swipe-stamp green"
+              style={{ opacity: flyOut === 'right' ? 1 : Math.min(1, dragX / 95) }}
+            >
+              UMIEM
             </div>
+          )}
+          {(dragX < -16 || flyOut === 'left') && (
+            <div
+              className="swipe-stamp orange"
+              style={{ opacity: flyOut === 'left' ? 1 : Math.min(1, -dragX / 95) }}
+            >
+              NIE UMIEM
+            </div>
+          )}
 
-            <div className="q-card flip-face flip-back">
-              <div className="q-card-tools">
-                <SpeakButton
-                  text={textToSpeak}
-                  label=""
-                  className="icon-btn"
-                  title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
-                />
-                <button
-                  type="button"
-                  className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
-                  aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
-                  title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
-                  onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
-                >
-                  {currentProgress?.difficult ? '★' : '☆'}
-                </button>
-              </div>
-              <div className="q-card-center">
-                <div className={isSentence ? 'q-sent small-hanzi' : 'q-word small-hanzi'} lang="zh-CN">
-                  {textToSpeak}
+          <div
+            className={`q-scene card-enter ${flipped ? 'is-flipped' : ''} ${dragX > 20 || flyOut === 'right' ? 'swipe-right' : ''} ${dragX < -20 || flyOut === 'left' ? 'swipe-left' : ''}`}
+            role="button"
+            tabIndex={0}
+            aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
+          >
+            <div className="flip-inner">
+              {/* PRZÓD KARTY: wyłącznie chińskie znaki + audio + gwiazdka */}
+              <div className="q-card flip-face flip-front">
+                <div className="q-card-tools">
+                  <SpeakButton
+                    text={textToSpeak}
+                    label=""
+                    className="icon-btn"
+                    title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+                  />
+                  <button
+                    type="button"
+                    className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
+                    aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+                    title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+                    onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+                  >
+                    {currentProgress?.difficult ? '★' : '☆'}
+                  </button>
                 </div>
-                <div className="q-back">
-                  {isSentence ? (
-                    <>
-                      <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                      <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
-                      {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
-                      <div className="q-linked" onClick={(e) => e.stopPropagation()}>
-                        <span className="small muted">Słowo: <strong lang="zh-CN">{currentCard.word.hanzi}</strong> ({currentCard.word.pinyin}) — {currentCard.word.meaningPl}</span>
-                        <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
-                      <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
-                      {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
-                      {currentCard.word.topics.length > 0 && (
-                        <div className="q-topics">
-                          {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
+                <div className="q-card-center">
+                  <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
+                    {textToSpeak}
+                  </div>
+                </div>
+                <div className="q-card-foot small muted">
+                  ← Nie umiem · {isSentence ? 'ZDANIE' : 'SŁOWO'} · Umiem →
+                </div>
+              </div>
+
+              {/* TYŁ KARTY: bez hanzi — czysty pinyin i znaczenie */}
+              <div className="q-card flip-face flip-back">
+                <div className="q-card-tools">
+                  <SpeakButton
+                    text={textToSpeak}
+                    label=""
+                    className="icon-btn"
+                    title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+                  />
+                  <button
+                    type="button"
+                    className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
+                    aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+                    title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+                    onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+                  >
+                    {currentProgress?.difficult ? '★' : '☆'}
+                  </button>
+                </div>
+                <div className="q-card-center">
+                  <div className="q-back-only">
+                    {isSentence ? (
+                      <>
+                        <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                        <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
+                        {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
+                        <div className="q-linked" onClick={(e) => e.stopPropagation()}>
+                          <span className="small muted">
+                            Słowo: <strong className="pinyin">{currentCard.word.pinyin || '—'}</strong>
+                            {currentCard.word.meaningPl ? ` · ${currentCard.word.meaningPl}` : ''}
+                          </span>
+                          <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
                         </div>
-                      )}
-                      {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
-                    </>
-                  )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                        <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
+                        {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
+                        {currentCard.word.topics.length > 0 && (
+                          <div className="q-topics">
+                            {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
+                          </div>
+                        )}
+                        {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-              <div className="q-card-foot small muted">
-                {isSentence ? 'ZDANIE' : 'SŁOWO'}
+                <div className="q-card-foot small muted">
+                  ← Nie umiem · {isSentence ? 'ZDANIE' : 'SŁOWO'} · Umiem →
+                </div>
               </div>
             </div>
           </div>
@@ -830,10 +970,10 @@ export function StudyPage() {
             </button>
           ) : (
             <div className="q-grade-row">
-              <button className="q-grade-btn orange" type="button" onClick={() => void handleGrade('unknown')}>
+              <button className="q-grade-btn orange" type="button" onClick={() => triggerAnimatedGrade('unknown')}>
                 Nie umiem
               </button>
-              <button className="q-grade-btn green" type="button" onClick={() => void handleGrade('known')}>
+              <button className="q-grade-btn green" type="button" onClick={() => triggerAnimatedGrade('known')}>
                 Umiem
               </button>
             </div>

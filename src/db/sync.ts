@@ -6,17 +6,14 @@ import type { CardKey, Deck, DeckItem, Library, Progress, Review, Sentence, Word
  * SYNCHRONIZACJA MIĘDZY KOMPUTEREM A TELEFONEM
  * --------------------------------------------
  * Bezpłatna, bez własnego serwera: dane zapisywane są w PRYWATNYM (sekretnym) GitHub Gist.
- * Obie aplikacje (komputer i telefon) łączą oba zestawy danych (`mergeBackupData`),
- * zachowując nowsze edycje oraz postępy z obu urządzeń.
- *
- * Token GitHub (z uprawnieniem wyłącznie `gist`) pozostaje wyłącznie w `localStorage` urządzenia.
+ * Wystarczy wkleić sam Token GitHub (`gist`) na komputerze i na telefonie — aplikacja
+ * sama odnajdzie istniejący plik `fiszki-sync.json` na Twoim koncie GitHub.
  */
 
 const GIST_FILENAME = 'fiszki-sync.json';
 
 /** Bezpieczne dwustronne scalenie dwóch kopii danych (komputer ↔ telefon). */
 export function mergeBackupData(local: BackupData, remote: BackupData): BackupData {
-  // Słowa: według id, wygrywa nowszy `updatedAt`.
   const wordsMap = new Map<string, Word>();
   for (const w of local.words) wordsMap.set(w.id, w);
   for (const w of remote.words) {
@@ -24,7 +21,6 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     if (!cur || w.updatedAt > cur.updatedAt) wordsMap.set(w.id, w);
   }
 
-  // Zdania: według id, wygrywa nowszy `updatedAt`.
   const sentencesMap = new Map<string, Sentence>();
   for (const s of local.sentences) sentencesMap.set(s.id, s);
   for (const s of remote.sentences) {
@@ -32,8 +28,6 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     if (!cur || s.updatedAt > cur.updatedAt) sentencesMap.set(s.id, s);
   }
 
-  // Postępy: dla każdej karty bierzemy rekord z nowszym `lastReviewedAt`
-  // (a przy remisie — ten z większą liczbą prób).
   const progressMap = new Map<CardKey, Progress>();
   for (const p of local.progress) progressMap.set(p.cardKey, p);
   for (const p of remote.progress) {
@@ -55,14 +49,12 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     }
   }
 
-  // Zestawy: suma po id.
   const decksMap = new Map<string, Deck>();
   for (const d of local.decks) decksMap.set(d.id, d);
   for (const d of remote.decks) {
     if (!decksMap.has(d.id)) decksMap.set(d.id, d);
   }
 
-  // Przynależność do zestawów: suma po parze deckId+wordId.
   const deckItemsMap = new Map<string, DeckItem>();
   for (const di of local.deckItems) deckItemsMap.set(`${di.deckId}|${di.wordId}`, di);
   for (const di of remote.deckItems) {
@@ -70,14 +62,12 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     if (!deckItemsMap.has(k)) deckItemsMap.set(k, di);
   }
 
-  // Historia ocen: deduplikacja po (cardKey, at, result, sessionId).
   const reviewsMap = new Map<string, Review>();
   for (const r of [...local.reviews, ...remote.reviews]) {
     const key = `${r.cardKey}|${r.at}|${r.result}|${r.sessionId}`;
     if (!reviewsMap.has(key)) reviewsMap.set(key, r);
   }
 
-  // Biblioteki: suma po id.
   const libsMap = new Map<string, Library>();
   for (const l of local.libraries ?? []) libsMap.set(l.id, l);
   for (const l of remote.libraries ?? []) {
@@ -106,15 +96,75 @@ export interface SyncResult {
   decks: number;
 }
 
-function gistHeaders(token: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${token.trim()}`,
-    Accept: 'application/vnd.github+json',
-    'Content-Type': 'application/json',
-  };
+interface GistListEntry {
+  id: string;
+  updated_at?: string;
+  files?: Record<string, { size?: number }>;
 }
 
-/** Dwustronna synchronizacja z prywatnym GitHub Gist. Jeśli `gistId` jest puste, tworzy nowy Gist. */
+function authHeaders(token: string, withJsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token.trim()}`,
+    Accept: 'application/vnd.github+json',
+  };
+  if (withJsonBody) headers['Content-Type'] = 'application/json';
+  return headers;
+}
+
+/** Wybiera najlepszy Gist z plikiem `fiszki-sync.json` (największy plik danych, potem najnowszy). */
+export function pickBestSyncGist(gists: GistListEntry[]): string | null {
+  const matches = gists
+    .filter((g) => Boolean(g.files?.[GIST_FILENAME]))
+    .map((g) => ({
+      id: g.id,
+      size: g.files?.[GIST_FILENAME]?.size ?? 0,
+      updated: g.updated_at ? Date.parse(g.updated_at) : 0,
+    }));
+  if (matches.length === 0) return null;
+  // Preferuj Gist z największą ilością danych (żeby pusty Gist z drugiego urządzenia nie przysłonił pełnej biblioteki).
+  matches.sort((a, b) => (b.size !== a.size ? b.size - a.size : b.updated - a.updated));
+  return matches[0].id;
+}
+
+async function findExistingSyncGist(token: string): Promise<string | null> {
+  const res = await fetch('https://api.github.com/gists?per_page=100', {
+    headers: authHeaders(token, false),
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(`Błąd logowania tokenem GitHub (HTTP ${res.status}). Sprawdź, czy token ma uprawnienie „gist”.`);
+  }
+  const list = (await res.json()) as GistListEntry[];
+  return pickBestSyncGist(list);
+}
+
+async function fetchRemoteBackup(token: string, gistId: string): Promise<BackupData | null> {
+  const getRes = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+    headers: authHeaders(token, false),
+    cache: 'no-store',
+  });
+  if (!getRes.ok) {
+    throw new Error(`Nie udało się pobrać Gista (HTTP ${getRes.status}). Sprawdź token i ID Gista.`);
+  }
+  const gistJson = (await getRes.json()) as {
+    files?: Record<string, { content?: string; truncated?: boolean; raw_url?: string }>;
+  };
+  const file = gistJson.files?.[GIST_FILENAME];
+  if (!file) return null;
+  let contentText = file.content ?? '';
+  if (file.truncated && file.raw_url) {
+    const rawRes = await fetch(file.raw_url, { cache: 'no-store' });
+    if (rawRes.ok) contentText = await rawRes.text();
+  }
+  if (!contentText.trim()) return null;
+  return validateBackup(JSON.parse(contentText) as unknown);
+}
+
+/**
+ * Dwustronna synchronizacja z prywatnym GitHub Gist.
+ * - Jeśli `gistId` jest puste, automatycznie odnajduje istniejący `fiszki-sync.json` na koncie!
+ * - Jeśli obecny `gistId` wskazuje na pusty plik, a na koncie jest inny Gist z danymi, przełącza się automatycznie!
+ */
 export async function syncWithGist(
   db: FiszkiDB,
   token: string,
@@ -125,36 +175,35 @@ export async function syncWithGist(
 
   const local = await exportBackup(db);
   let targetGistId = gistId.trim();
+
+  if (!targetGistId) {
+    targetGistId = (await findExistingSyncGist(cleanToken)) ?? '';
+  }
+
   let merged: BackupData = local;
 
   if (targetGistId) {
-    const getRes = await fetch(`https://api.github.com/gists/${encodeURIComponent(targetGistId)}`, {
-      headers: gistHeaders(cleanToken),
-    });
-    if (!getRes.ok) {
-      throw new Error(`Nie udało się pobrać Gista (HTTP ${getRes.status}). Sprawdź token i ID Gista.`);
+    let remote = await fetchRemoteBackup(cleanToken, targetGistId);
+
+    // Jeśli wskazany Gist i lokalna baza są puste, sprawdź, czy na koncie istnieje inny, niepusty Gist z fiszkami!
+    if (local.words.length === 0 && (!remote || remote.words.length === 0)) {
+      const betterId = await findExistingSyncGist(cleanToken);
+      if (betterId && betterId !== targetGistId) {
+        targetGistId = betterId;
+        remote = await fetchRemoteBackup(cleanToken, targetGistId);
+      }
     }
-    const gistJson = (await getRes.json()) as {
-      files?: Record<string, { content?: string; truncated?: boolean; raw_url?: string }>;
-    };
-    const file = gistJson.files?.[GIST_FILENAME];
-    if (file) {
-      let contentText = file.content ?? '';
-      if (file.truncated && file.raw_url) {
-        const rawRes = await fetch(file.raw_url);
-        if (rawRes.ok) contentText = await rawRes.text();
-      }
-      if (contentText.trim()) {
-        const remote = validateBackup(JSON.parse(contentText) as unknown);
-        merged = mergeBackupData(local, remote);
-      }
+
+    if (remote) {
+      merged = mergeBackupData(local, remote);
     }
 
     await restoreBackup(db, merged, 'replace');
 
     const patchRes = await fetch(`https://api.github.com/gists/${encodeURIComponent(targetGistId)}`, {
       method: 'PATCH',
-      headers: gistHeaders(cleanToken),
+      headers: authHeaders(cleanToken, true),
+      cache: 'no-store',
       body: JSON.stringify({
         files: {
           [GIST_FILENAME]: { content: JSON.stringify(merged) },
@@ -167,7 +216,8 @@ export async function syncWithGist(
   } else {
     const createRes = await fetch('https://api.github.com/gists', {
       method: 'POST',
-      headers: gistHeaders(cleanToken),
+      headers: authHeaders(cleanToken, true),
+      cache: 'no-store',
       body: JSON.stringify({
         description: 'Fiszki 中文 — prywatna synchronizacja (komputer ↔ telefon)',
         public: false,

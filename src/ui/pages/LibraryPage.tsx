@@ -304,11 +304,11 @@ export function LibraryPage() {
 
   async function handleAutoLinkSentences() {
     const res = await autoLinkSentencesToWords(db, 2);
-    setRuleStatus(
-      res.linkedPairs > 0
-        ? `Połączono ${res.linkedPairs} nowych powiązań w ${res.updatedSentences} zdaniach (limit: 2 zdania na słowo).`
-        : 'Wszystkie pasujące zdania są już połączone (limit: 2 zdania na słowo).',
-    );
+    const parts: string[] = [];
+    if (res.convertedToSentences > 0) parts.push(`zamieniono ${res.convertedToSentences} zdań zapisanych jako słowa`);
+    if (res.fixedMeanings > 0) parts.push(`uzupełniono ${res.fixedMeanings} brakujących znaczeń`);
+    if (res.linkedPairs > 0) parts.push(`dodano ${res.linkedPairs} powiązań zdań (limit: 2 na słowo)`);
+    setRuleStatus(parts.length > 0 ? `Naprawiono: ${parts.join(', ')}.` : 'Wszystkie pasujące zdania i znaczenia są już uzupełnione (limit: 2 zdania na słowo).');
   }
 
   return (
@@ -323,14 +323,14 @@ export function LibraryPage() {
           >
             Biblioteki ({libraries.length})
           </button>
-          {sentences.length > 0 && (
+          {words.length > 0 && (
             <button
               type="button"
               className="btn small"
               onClick={() => void handleAutoLinkSentences()}
-              title="Automatycznie dopina zdania do pasujących słów (maks. 2 zdania na słowo)"
+              title="Zamienia błędnie zaimportowane zdania-słowa, uzupełnia brakujące znaczenia i łączy zdania (max 2 na słowo)"
             >
-              Połącz zdania (max 2)
+              Napraw i połącz (max 2)
             </button>
           )}
           {words.length > 0 && (

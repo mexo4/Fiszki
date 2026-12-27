@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FiszkiDB } from '../db/database';
 import { addWord } from '../db/library';
+import { setHskDictForTest } from '../autofill/dict';
 import { buildImportPreview, executeImport, guessMapping, parseDelimitedText } from './csvImport';
 import { freshDb } from '../test/helpers';
 
@@ -97,5 +99,41 @@ describe('import CSV/TSV', () => {
     const res = await executeImport(db, preview, { skipDuplicates: true });
     expect(res.addedWords).toBe(3);
     expect(res.addedSentences).toBe(3);
+  });
+
+  it('naprawia błędy ze zrzutów: 当作 (sam pinyin), zdania bez kropki (她把我当作好朋友), 真 (zhēn - really) i notatki PL', () => {
+    const hsk = JSON.parse(fs.readFileSync('public/data/hsk.json', 'utf8'));
+    setHskDictForTest(hsk);
+    try {
+      const raw = [
+        '当作\tdàng zuò',
+        '她把我当作好朋友\tShe thinks of me as her best friend.',
+        '真\tzhēn - really',
+        '懂\tdǒng - to understand',
+        '2. le (na końcu zdania) - Zmiana stanu / „już”: 下雨了。(Zaczęło padać / Już pada.) 3. le - Wzmocnienie\tnotatka',
+      ].join('\n');
+
+      const table = parseDelimitedText(raw);
+      const mapping = guessMapping(table);
+      const preview = buildImportPreview(table, mapping, []);
+
+      // Polska notatka gramatyczna została pominięta, a „她把我当作好朋友” (7 znaków bez kropki) trafiło do zdań!
+      expect(preview.words.map((w) => w.hanzi)).toEqual(['当作', '真', '懂']);
+      expect(preview.sentences).toHaveLength(1);
+      expect(preview.sentences[0].hanzi).toBe('她把我当作好朋友');
+      expect(preview.sentences[0].parentWordHanzis).toContain('当作');
+      expect(preview.sentences[0].translationPl).toBe('She thinks of me as her best friend.');
+
+      // 当作 nie ma już pinyinu jako znaczenia — zostało uzupełnione ze słownika HSK!
+      const dangzuo = preview.words.find((w) => w.hanzi === '当作')!;
+      expect(dangzuo.meaningPl).not.toBe('dàng zuò');
+      expect(dangzuo.meaningPl.length).toBeGreaterThan(3);
+
+      // 真 i 懂 mają wyczyszczony prefiks pinyinu z pola znaczenia:
+      expect(preview.words.find((w) => w.hanzi === '真')?.meaningPl).toBe('really');
+      expect(preview.words.find((w) => w.hanzi === '懂')?.meaningPl).toBe('to understand');
+    } finally {
+      setHskDictForTest(null);
+    }
   });
 });

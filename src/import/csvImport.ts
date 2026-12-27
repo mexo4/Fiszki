@@ -1,8 +1,9 @@
 import type { FiszkiDB } from '../db/database';
 import { normalizeTopics } from '../db/library';
 import { addWordsToDeck, createDeck } from '../db/decks';
-import { generatePinyin, hasChinese, lookupWordSync } from '../autofill/dict';
+import { cleanEnglishMeaning, countChineseChars, generatePinyin, hasChinese, lookupWordSync } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
+import { stripTones } from '../model/search';
 import { newId } from '../model/id';
 import {
   ANKI_LIBRARY_ID,
@@ -75,6 +76,7 @@ export interface PreviewSentenceItem {
   translationPl: string;
   notes: string;
   missingParent: boolean;
+  cappedOut?: boolean;
   warnings: string[];
 }
 
@@ -139,9 +141,52 @@ function parseCombinedAnkiBack(raw: string): { pinyin: string; translation: stri
   return { pinyin: '', translation: body.trim(), linkedWord };
 }
 
+/** Rozpoznaje zapisy typu `zhēn - really` lub `dàng zuò` (sam pinyin zamiast znaczenia). */
+function normalizeMeaningAndPinyin(
+  hanzi: string,
+  rawPinyin: string,
+  rawMeaning: string,
+): { pinyin: string; meaning: string } {
+  const offline = lookupWordSync(hanzi);
+  let pinyin = rawPinyin.trim();
+  let meaning = rawMeaning.trim();
+
+  // Przypadek „zhēn - really” / „dǒng – to understand” w kolumnie znaczenia:
+  const dashSplit = meaning.match(/^([^\-\–—]{1,40}?)\s*[\-\–—]\s*(.+)$/);
+  if (dashSplit) {
+    const left = dashSplit[1].trim();
+    const right = dashSplit[2].trim();
+    const expected = stripTones(pinyin || offline.pinyin || generatePinyin(hanzi));
+    if (expected && stripTones(left) === expected) {
+      if (!pinyin) pinyin = left;
+      meaning = right;
+    }
+  }
+
+  // Przypadek, gdy kolumna znaczenia zawiera WYŁĄCZNIE sam pinyin (np. 当作 → „dàng zuò”):
+  const expectedPinyin = stripTones(pinyin || offline.pinyin || generatePinyin(hanzi));
+  if (meaning && expectedPinyin && stripTones(meaning) === expectedPinyin) {
+    if (!pinyin) pinyin = meaning;
+    meaning = '';
+  }
+
+  // Jeśli nadal brakuje znaczenia, uzupełnij ze słownika offline HSK (np. 当作 → „to treat as; to regard as”).
+  if (!meaning && offline.meaningsEn.length > 0) {
+    meaning = offline.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
+  }
+
+  return {
+    pinyin: pinyin || offline.pinyin || generatePinyin(hanzi),
+    meaning,
+  };
+}
+
 /**
- * Przypisuje zdaniom powiązane słowa (może być kilka słów na jedno zdanie!),
- * pilnując limitu `maxPerWord` (domyślnie 2) zdań na jedno słowo.
+ * Dwuetapowe przypisywanie zdań do słów (zdanie może łączyć się z wieloma słowami,
+ * ale każde słowo dostaje MAKSYMALNIE `maxPerWord` — domyślnie 2 — zdań!).
+ *
+ * Etap 1: najpierw jawni rodzice (np. pogrubione słowo w Anki), do limitu 2 na słowo.
+ * Etap 2: dodatkowe pasujące słowa występujące w zdaniu (preferując te z 0, potem 1 zdaniem), do limitu 2.
  */
 export function assignSentenceLinks(
   sentences: Array<{
@@ -154,45 +199,38 @@ export function assignSentenceLinks(
 ): string[][] {
   const uniqueWords = [...new Set(availableWordHanzis.filter(Boolean))];
   const wordSet = new Set(uniqueWords);
-  // Preferuj dłuższe (bardziej konkretne) słowa.
   const sortedWords = [...uniqueWords].sort((a, b) => b.length - a.length);
   const counts = new Map<string, number>(existingCounts ?? []);
+  const results: string[][] = sentences.map(() => []);
 
-  return sentences.map((s) => {
-    const linked: string[] = [];
-    const addIfAllowed = (w: string, allowOverCap = false): boolean => {
-      if (!w || !wordSet.has(w) || linked.includes(w)) return false;
-      const cur = counts.get(w) ?? 0;
-      if (!allowOverCap && cur >= maxPerWord) return false;
-      linked.push(w);
-      counts.set(w, cur + 1);
-      return true;
-    };
+  const addIfAllowed = (idx: number, w: string): boolean => {
+    if (!w || !wordSet.has(w) || results[idx].includes(w)) return false;
+    const cur = counts.get(w) ?? 0;
+    if (cur >= maxPerWord) return false;
+    results[idx].push(w);
+    counts.set(w, cur + 1);
+    return true;
+  };
 
-    // 1. Najpierw jawnie wskazane słowo (np. pogrubione w Anki lub z kolumny wordHanzi), jeśli mieści się w limicie.
-    for (const p of s.explicitParents) {
-      addIfAllowed(p, false);
+  // Etap 1: najpierw jawni rodzice (żeby wczesne wielokrotne łączenie nie zabrało limitu właściwemu słowu).
+  for (let i = 0; i < sentences.length; i++) {
+    for (const p of sentences[i].explicitParents) {
+      addIfAllowed(i, p);
     }
+  }
 
-    // 2. Dopasuj też inne pasujące słowa występujące w treści zdania (najpierw te z 0 zdaniami, potem 1, stop przy limicie 2!).
+  // Etap 2: dopasuj inne słowa występujące w treści zdania (najpierw słowa mające 0 zdań, potem 1, stop przy 2).
+  for (let i = 0; i < sentences.length; i++) {
+    const s = sentences[i];
     const matches = sortedWords
-      .filter((w) => !linked.includes(w) && s.hanzi.includes(w))
+      .filter((w) => !results[i].includes(w) && s.hanzi.includes(w))
       .sort((a, b) => (counts.get(a) ?? 0) - (counts.get(b) ?? 0));
-
     for (const w of matches) {
-      addIfAllowed(w, false);
+      addIfAllowed(i, w);
     }
+  }
 
-    // 3. Jeśli wszystkie słowa w zdaniu osiągnęły już limit 2, a zdanie ma jawnego rodzica,
-    //    zachowujemy jawnego rodzica tylko jako rezerwowe powiązanie (albo zostawiamy puste, gdy to nadmiar).
-    if (linked.length === 0) {
-      for (const p of s.explicitParents) {
-        if (addIfAllowed(p, true)) break;
-      }
-    }
-
-    return linked;
-  });
+  return results;
 }
 
 /** Automatycznie zgaduje separator (pomijając linie `#...` z nagłówka eksportu Anki). */
@@ -374,12 +412,19 @@ export function buildImportPreview(
     }
 
     const hasSentenceCol = mapping.columns.includes('sentenceHanzi');
+    const zhLen = countChineseChars(wHanzi);
+    const nonSpaceLen = wHanzi.replace(/\s+/g, '').length;
+    // Ignorujemy gigantyczne notatki gramatyczne głównie po polsku/angielsku (poniżej 25% znaków chińskich przy > 40 znakach).
+    if (!isMarkedSentence && !isMarkedWord && !sHanzi && nonSpaceLen > 40 && zhLen / nonSpaceLen < 0.25) {
+      continue;
+    }
+
+    // Zdanie: kończy się interpunkcją zdaniową LUB ma co najmniej 5 znaków chińskich (np. „她把我当作好朋友” bez kropki!).
     const looksLikeStandaloneSentence =
       mapping.defaultRowKind === 'auto' &&
       !hasSentenceCol &&
       !isMarkedWord &&
-      /[。！？!?]/.test(wHanzi) &&
-      wHanzi.length > 2;
+      ((/[。！？!?]/.test(wHanzi) && zhLen > 2) || zhLen >= 5);
 
     if (isMarkedSentence || mapping.defaultRowKind === 'sentence' || looksLikeStandaloneSentence) {
       const hanzi = sHanzi || wHanzi;
@@ -410,22 +455,24 @@ export function buildImportPreview(
       const hsk = parseHskCell(wHskRaw);
       if (hsk.warning) warnings.push(hsk.warning);
       const offline = lookupWordSync(wHanzi);
-      const finalPinyin = wPinyin || offline.pinyin || generatePinyin(wHanzi);
+      const normalized = normalizeMeaningAndPinyin(wHanzi, wPinyin, wMeaning);
+      const finalPinyin = normalized.pinyin;
+      const finalMeaning = normalized.meaning;
       const finalHsk = hsk.value ?? offline.hskLevel;
       const parsedTopics = wTopicsRaw ? normalizeTopics(wTopicsRaw.split(/[,;]/)) : [];
       const finalTopics = parsedTopics.length > 0
         ? parsedTopics
-        : detectTopics(wHanzi, [...offline.meaningsEn.slice(0, 2), wMeaning]);
+        : detectTopics(wHanzi, [...offline.meaningsEn.slice(0, 2), finalMeaning]);
 
       if (!finalPinyin) warnings.push('brak pinyinu');
-      if (!wMeaning) warnings.push('brak znaczenia');
+      if (!finalMeaning) warnings.push('brak znaczenia');
       const isDuplicate = existingSet.has(wHanzi) || seenInImport.has(wHanzi);
       seenInImport.add(wHanzi);
       words.push({
         rowNumber,
         hanzi: wHanzi,
         pinyin: finalPinyin,
-        meaningPl: wMeaning,
+        meaningPl: finalMeaning,
         extraMeanings: wExtra,
         hskLevel: finalHsk,
         topics: finalTopics,
@@ -451,16 +498,22 @@ export function buildImportPreview(
 
   // Połącz zdania ze słowami (z obsługą wielu słów na zdanie i limitem 2 zdań na słowo!).
   const allAvailableWords = [...new Set([...existingSet, ...seenInImport])];
+  const availableWordSet = new Set(allAvailableWords);
   const links = assignSentenceLinks(rawSentences, allAvailableWords, undefined, maxSentencesPerWord);
 
   const sentences: PreviewSentenceItem[] = rawSentences.map((s, idx) => {
     const linkedWords = links[idx] ?? [];
-    const primary = linkedWords[0] ?? s.explicitParents[0] ?? '';
-    const missingParent = linkedWords.length === 0;
+    const hasExistingMatch =
+      s.explicitParents.some((p) => availableWordSet.has(p)) ||
+      allAvailableWords.some((w) => w.length > 0 && s.hanzi.includes(w));
+    const cappedOut = linkedWords.length === 0 && hasExistingMatch;
+    const missingParent = linkedWords.length === 0 && !cappedOut;
+    const primary = linkedWords[0] ?? (cappedOut ? '' : (s.explicitParents[0] ?? ''));
     const warnings: string[] = [];
     if (!s.pinyin) warnings.push('brak pinyinu');
     if (!s.translationPl) warnings.push('brak tłumaczenia');
-    if (missingParent) warnings.push(primary ? `nie znaleziono słowa „${primary}”` : 'brak powiązanego słowa');
+    if (cappedOut) warnings.push(`pominięte: limit ${maxSentencesPerWord} zdań na słowo`);
+    else if (missingParent) warnings.push(primary ? `nie znaleziono słowa „${primary}”` : 'brak powiązanego słowa');
     return {
       rowNumber: s.rowNumber,
       parentWordHanzi: primary,
@@ -470,6 +523,7 @@ export function buildImportPreview(
       translationPl: s.translationPl,
       notes: s.notes,
       missingParent,
+      cappedOut,
       warnings,
     };
   });
@@ -542,6 +596,7 @@ export async function executeImport(
     const s = preview.sentences[i];
     const hanzi = s.hanzi.trim();
     if (!hanzi) continue;
+    if (s.cappedOut) continue;
     if (options.skipDuplicates && existingSentenceHanzi.has(hanzi)) continue;
 
     const parentHanzis = s.parentWordHanzis && s.parentWordHanzis.length > 0

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeBackupData } from './sync';
+import { mergeBackupData, pickBestSyncGist } from './sync';
 import type { BackupData } from './backup';
 import { wordKey } from '../model/types';
 
@@ -56,5 +56,14 @@ describe('synchronizacja (mergeBackupData)', () => {
     const merged = mergeBackupData(local, remote);
     expect(merged.progress[0]).toMatchObject({ knownCount: 3, difficult: true, lastReviewedAt: 200 });
     expect(merged.reviews).toHaveLength(2);
+  });
+
+  it('wybiera istniejący Gist z największym plikiem fiszki-sync.json zamiast pustego duplikatu', () => {
+    const picked = pickBestSyncGist([
+      { id: 'empty-phone', updated_at: '2026-12-27T19:30:43Z', files: { 'fiszki-sync.json': { size: 385 } } },
+      { id: 'full-pc', updated_at: '2026-12-27T19:30:04Z', files: { 'fiszki-sync.json': { size: 246150 } } },
+      { id: 'other', updated_at: '2026-12-27T20:00:00Z', files: { 'notes.txt': { size: 999999 } } },
+    ]);
+    expect(picked).toBe('full-pc');
   });
 });
