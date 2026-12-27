@@ -249,6 +249,11 @@ export function StudyPage() {
   }, [currentCard, localProgress]);
 
   useEffect(() => {
+    document.body.classList.toggle('in-study-session', phase === 'session');
+    return () => { document.body.classList.remove('in-study-session'); };
+  }, [phase]);
+
+  useEffect(() => {
     if (phase !== 'session') return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
