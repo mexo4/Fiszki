@@ -6,18 +6,36 @@ import {
   addSentence, deleteSentence, deleteWord, getWordWithSentences, missingSentenceFields,
   missingWordFields, updateSentence,
 } from '../../db/library';
-import { decksOfWord } from '../../db/decks';
-import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
-import { sentenceKey, wordKey, type Progress } from '../../model/types';
+import { addWordsToDeck, decksOfWord, removeWordFromDeck } from '../../db/decks';
+import { setDifficult } from '../../db/progress';
+import { attempts, MASTERY_LABELS, masteryOf } from '../../model/mastery';
+import { sentenceKey, wordKey, type CardKey, type Progress } from '../../model/types';
 import { MissingBadges } from '../components/MissingBadges';
 import { SentenceForm } from '../components/SentenceForm';
+import { SpeakButton } from '../components/SpeakButton';
 
-function MasteryBadge({ progress }: { progress: Progress | undefined }) {
-  const m = masteryOf(progress);
-  return <span className={`badge mastery-${m}`}>{MASTERY_LABELS[m]}</span>;
+function formatLastDate(ts: number | null): string {
+  if (!ts) return 'brak prób';
+  return new Date(ts).toLocaleDateString('pl-PL');
 }
 
-/** Szczegóły słowa wraz z przypisanymi zdaniami. Każda fiszka pokazuje własny stan nauki. */
+function ProgressInfo({ progress }: { progress: Progress | undefined }) {
+  const m = masteryOf(progress);
+  const total = progress ? attempts(progress) : 0;
+  return (
+    <span className="meta-inline">
+      <span className={`badge mastery-${m}`}>{MASTERY_LABELS[m]}</span>
+      {progress?.difficult && <span className="badge warn">trudna</span>}
+      {total > 0 && (
+        <span className="small muted">
+          {progress!.knownCount}✓ / {progress!.unknownCount}✗ ({formatLastDate(progress!.lastReviewedAt)})
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** Szczegóły słowa wraz z przypisanymi zdaniami. Każda fiszka ma własną wymowę i postęp. */
 export function WordDetailPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
@@ -28,13 +46,15 @@ export function WordDetailPage() {
     if (!ws) return null;
     const keys = [wordKey(id), ...ws.sentences.map((s) => sentenceKey(s.id))];
     const progress = await db.progress.bulkGet(keys);
-    return { ...ws, progress, decks: await decksOfWord(db, id) };
+    const [decks, allDecks] = await Promise.all([decksOfWord(db, id), db.decks.orderBy('name').toArray()]);
+    return { ...ws, progress, decks, allDecks };
   }, [id]);
 
   if (data === undefined) return <p>Ładowanie…</p>;
   if (data === null) return <p>Nie znaleziono słowa. <Link to="/biblioteka">Wróć do biblioteki</Link></p>;
 
-  const { word, sentences, progress, decks } = data;
+  const { word, sentences, progress, decks, allDecks } = data;
+  const wordDeckIds = new Set(decks.map((d) => d.id));
 
   async function handleDeleteWord() {
     const msg = sentences.length > 0
@@ -50,66 +70,115 @@ export function WordDetailPage() {
     await deleteSentence(db, sid);
   }
 
+  async function handleToggleDifficult(key: CardKey, current: boolean) {
+    await setDifficult(db, key, !current);
+  }
+
+  async function handleToggleDeck(deckId: string) {
+    if (wordDeckIds.has(deckId)) {
+      await removeWordFromDeck(db, deckId, word.id);
+    } else {
+      await addWordsToDeck(db, deckId, [word.id]);
+    }
+  }
+
   return (
     <section>
       <p><Link to="/biblioteka">← Biblioteka</Link></p>
       <div className="card word-card">
         <div className="word-head">
           <span className="hanzi-lg" lang="zh-CN">{word.hanzi}</span>
-          <div>
+          <div className="grow">
             <div className="pinyin big">{word.pinyin || <em className="muted">brak pinyinu</em>}</div>
-            <div>{word.meaningPl}</div>
+            <div>{word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
             {word.extraMeanings && <div className="muted">{word.extraMeanings}</div>}
           </div>
+          <SpeakButton text={word.hanzi} label="Słowo" title="Odtwórz wymowę słowa" />
         </div>
         <div className="meta">
           <span className="badge">{word.hskLevel ? `HSK ${word.hskLevel}` : 'HSK: nieznany'}</span>
           {word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
-          <MasteryBadge progress={progress[0]} />
-          {progress[0]?.difficult && <span className="badge warn">trudna</span>}
+          <ProgressInfo progress={progress[0]} />
           <MissingBadges fields={missingWordFields(word)} />
         </div>
         {word.notes && <p className="notes">{word.notes}</p>}
-        <p className="small muted">
-          Zestawy: {decks.length ? decks.map((d) => d.name).join(', ') : 'brak'}
-        </p>
+
+        {allDecks.length > 0 && (
+          <div className="deck-chips">
+            <span className="small muted">Zestawy: </span>
+            {allDecks.map((d) => {
+              const active = wordDeckIds.has(d.id);
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  className={`chip-btn ${active ? 'active' : ''}`}
+                  onClick={() => handleToggleDeck(d.id)}
+                  title={active ? 'Usuń słowo z tego zestawu (nie usuwa z biblioteki)' : 'Dodaj słowo do tego zestawu'}
+                >
+                  {active ? '✓ ' : '+ '}{d.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="actions">
-          <Link className="btn" to={`/slowo/${word.id}/edytuj`}>Edytuj słowo</Link>
-          <button className="btn danger" onClick={handleDeleteWord}>Usuń słowo</button>
+          <button
+            className="btn small"
+            onClick={() => handleToggleDifficult(wordKey(word.id), Boolean(progress[0]?.difficult))}
+          >
+            {progress[0]?.difficult ? '★ Zdejmij „trudna”' : '☆ Oznacz jako trudną'}
+          </button>
+          <Link className="btn small" to={`/slowo/${word.id}/edytuj`}>Edytuj słowo</Link>
+          <button className="btn small danger" onClick={handleDeleteWord}>Usuń słowo</button>
         </div>
       </div>
 
       <h2>Zdania ({sentences.length})</h2>
       {sentences.length === 0 && <p className="muted">To słowo nie ma jeszcze zdań.</p>}
       <ul className="list">
-        {sentences.map((s, i) => (
-          <li key={s.id} className="card">
-            {editingId === s.id ? (
-              <SentenceForm
-                initial={s}
-                submitLabel="Zapisz zmiany"
-                onSubmit={async (d) => { await updateSentence(db, s.id, d); setEditingId(null); }}
-                onCancel={() => setEditingId(null)}
-              />
-            ) : (
-              <>
-                <div className="hanzi-line" lang="zh-CN">{s.hanzi}</div>
-                {s.pinyin && <div className="pinyin">{s.pinyin}</div>}
-                {s.translationPl && <div>{s.translationPl}</div>}
-                {s.notes && <div className="small muted">{s.notes}</div>}
-                <div className="meta">
-                  <MasteryBadge progress={progress[i + 1]} />
-                  {progress[i + 1]?.difficult && <span className="badge warn">trudna</span>}
-                  <MissingBadges fields={missingSentenceFields(s)} />
-                </div>
-                <div className="actions">
-                  <button className="btn small" onClick={() => setEditingId(s.id)}>Edytuj</button>
-                  <button className="btn small danger" onClick={() => handleDeleteSentence(s.id, s.hanzi)}>Usuń</button>
-                </div>
-              </>
-            )}
-          </li>
-        ))}
+        {sentences.map((s, i) => {
+          const sp = progress[i + 1];
+          return (
+            <li key={s.id} className="card">
+              {editingId === s.id ? (
+                <SentenceForm
+                  initial={s}
+                  submitLabel="Zapisz zmiany"
+                  onSubmit={async (d) => { await updateSentence(db, s.id, d); setEditingId(null); }}
+                  onCancel={() => setEditingId(null)}
+                />
+              ) : (
+                <>
+                  <div className="sentence-head">
+                    <div className="grow">
+                      <div className="hanzi-line" lang="zh-CN">{s.hanzi}</div>
+                      {s.pinyin && <div className="pinyin">{s.pinyin}</div>}
+                      {s.translationPl && <div>{s.translationPl}</div>}
+                    </div>
+                    <SpeakButton text={s.hanzi} label="Zdanie" title="Odtwórz wymowę zdania" />
+                  </div>
+                  {s.notes && <div className="small muted">{s.notes}</div>}
+                  <div className="meta">
+                    <ProgressInfo progress={sp} />
+                    <MissingBadges fields={missingSentenceFields(s)} />
+                  </div>
+                  <div className="actions">
+                    <button
+                      className="btn small"
+                      onClick={() => handleToggleDifficult(sentenceKey(s.id), Boolean(sp?.difficult))}
+                    >
+                      {sp?.difficult ? '★ Trudne' : '☆ Trudne'}
+                    </button>
+                    <button className="btn small" onClick={() => setEditingId(s.id)}>Edytuj</button>
+                    <button className="btn small danger" onClick={() => handleDeleteSentence(s.id, s.hanzi)}>Usuń</button>
+                  </div>
+                </>
+              )}
+            </li>
+          );
+        })}
       </ul>
 
       <h3>Dodaj zdanie do {word.hanzi}</h3>

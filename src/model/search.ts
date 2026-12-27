@@ -23,7 +23,8 @@ export function wordMatches(word: Word, query: string): boolean {
     word.hanzi.includes(q) ||
     stripTones(word.pinyin).includes(stripTones(q)) ||
     word.meaningPl.toLowerCase().includes(ql) ||
-    word.extraMeanings.toLowerCase().includes(ql)
+    word.extraMeanings.toLowerCase().includes(ql) ||
+    word.topics.some((t) => t.toLowerCase().includes(ql))
   );
 }
 

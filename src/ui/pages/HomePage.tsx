@@ -3,15 +3,21 @@ import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { loadSampleData } from '../../db/seed';
+import { attempts } from '../../model/mastery';
 
-/** Strona główna: podstawowe liczby i szybki dostęp do biblioteki. */
+/** Strona główna: liczby i szybki dostęp do nauki, biblioteki, zestawów i narzędzi. */
 export function HomePage() {
-  // useLiveQuery wykonuje zapytanie i AUTOMATYCZNIE odświeża widok, gdy dane w bazie się zmienią.
-  const counts = useLiveQuery(async () => ({
-    words: await db.words.count(),
-    sentences: await db.sentences.count(),
-    decks: await db.decks.count(),
-  }));
+  const counts = useLiveQuery(async () => {
+    const [words, sentences, decks, progress] = await Promise.all([
+      db.words.count(),
+      db.sentences.count(),
+      db.decks.count(),
+      db.progress.toArray(),
+    ]);
+    const practiced = progress.filter((p) => attempts(p) > 0).length;
+    const difficult = progress.filter((p) => p.difficult).length;
+    return { words, sentences, decks, practiced, difficult };
+  });
   const [message, setMessage] = useState('');
 
   async function handleLoadSample() {
@@ -35,14 +41,33 @@ export function HomePage() {
       </div>
 
       <div className="actions">
-        <Link className="btn primary" to="/biblioteka">Przeglądaj bibliotekę</Link>
-        <Link className="btn" to="/slowo/nowe">Dodaj słowo</Link>
+        <Link className="btn primary" to="/nauka">Rozpocznij naukę</Link>
+        <Link className="btn" to="/slowo/nowe">+ Dodaj słowo</Link>
+        <Link className="btn" to="/biblioteka">Biblioteka</Link>
+        <Link className="btn" to="/zestawy">Zestawy</Link>
       </div>
+
+      {counts.words > 0 && (
+        <div className="card">
+          <div className="quick-row">
+            <span>Przećwiczonych fiszek: <strong>{counts.practiced}</strong> z {counts.words + counts.sentences}</span>
+            <span>Trudnych: <strong>{counts.difficult}</strong></span>
+          </div>
+          <div className="actions">
+            <Link className="btn small" to="/statystyki">Statystyki i trudne</Link>
+            <Link className="btn small" to="/import">Import CSV/TSV</Link>
+            <Link className="btn small" to="/ustawienia">Ustawienia i kopia</Link>
+          </div>
+        </div>
+      )}
 
       {counts.words === 0 && (
         <div className="card muted-card">
-          <p>Biblioteka jest pusta. Dodaj pierwsze słowo albo wczytaj kilka przykładowych fiszek, żeby wypróbować aplikację.</p>
-          <button className="btn" onClick={handleLoadSample}>Wczytaj przykładowe dane</button>
+          <p>Biblioteka jest pusta. Dodaj pierwsze słowo (wystarczy wpisać hanzi — reszta uzupełni się sama), zaimportuj plik z Anki albo wczytaj dane przykładowe.</p>
+          <div className="actions">
+            <button className="btn" onClick={handleLoadSample}>Wczytaj przykładowe dane</button>
+            <Link className="btn" to="/import">Importuj CSV/TSV</Link>
+          </div>
         </div>
       )}
       {message && <p className="notice" role="status">{message}</p>}

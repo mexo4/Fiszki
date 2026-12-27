@@ -1,0 +1,185 @@
+import type { CardKey, CardKind, Progress, Sentence, Word } from '../model/types';
+import { sentenceKey, wordKey } from '../model/types';
+import { masteryOf } from '../model/mastery';
+
+/**
+ * BUDOWANIE KOLEJKI SESJI NAUKI (czysta logika – bez Reacta i bez bazy).
+ *
+ * Tryby:
+ *  - 'words'     → wyłącznie fiszki słów
+ *  - 'sentences' → wyłącznie fiszki zdaniowe (każda nadal pamięta swoje wordId)
+ *  - 'both'      → oba typy; słowa są losowane, a każde ich zdanie trafia na losowe
+ *                  miejsce PO swoim słowie (niekoniecznie bezpośrednio po nim).
+ */
+
+export type StudyMode = 'words' | 'sentences' | 'both';
+
+export type StudyScope =
+  | { type: 'all' }
+  | { type: 'deck'; deckId: string; wordIds: string[] }
+  | { type: 'hsk'; level: number | null } // null = bez przypisanego HSK
+  | { type: 'topic'; topic: string }
+  | { type: 'difficult' }
+  | { type: 'range'; start: number; end: number }; // 1-indeksowane, wg kolejności dodania
+
+export interface StudyCard {
+  cardKey: CardKey;
+  kind: CardKind;
+  wordId: string; // dla słowa: jego własne id; dla zdania: id powiązanego słowa
+  word: Word; // referencja do słowa (do podglądu relacji i przycisku wymowy słowa)
+  sentence?: Sentence; // ustawione tylko dla kind === 'sentence'
+}
+
+export interface BuildSessionOptions {
+  words: Word[];
+  sentences: Sentence[];
+  progress: Map<CardKey, Progress>;
+  mode: StudyMode;
+  scope: StudyScope;
+  shuffle?: boolean;
+  limit?: number | null; // null/undefined = bez limitu
+  onlyNotMastered?: boolean;
+  rng?: () => number; // wstrzykiwalny generator do deterministycznych testów
+}
+
+/** Losowanie Fishera–Yatesa (zwraca nową tablicę, nie modyfikuje wejścia). */
+export function shuffleArray<T>(items: T[], rng: () => number = Math.random): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function filterWordsByScope(words: Word[], scope: StudyScope): Word[] {
+  switch (scope.type) {
+    case 'all':
+    case 'difficult':
+      return words;
+    case 'deck': {
+      const allowed = new Set(scope.wordIds);
+      return words.filter((w) => allowed.has(w.id));
+    }
+    case 'hsk':
+      return words.filter((w) => w.hskLevel === scope.level);
+    case 'topic':
+      return words.filter((w) => w.topics.includes(scope.topic));
+    case 'range': {
+      const sorted = [...words].sort((a, b) => a.createdAt - b.createdAt);
+      const from = Math.max(0, scope.start - 1);
+      const to = Math.max(from, scope.end);
+      return sorted.slice(from, to);
+    }
+  }
+}
+
+export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
+  const {
+    words,
+    sentences,
+    progress,
+    mode,
+    scope,
+    shuffle = true,
+    limit = null,
+    onlyNotMastered = false,
+    rng = Math.random,
+  } = options;
+
+  const scopedWords = filterWordsByScope(words, scope);
+  const wordsById = new Map(scopedWords.map((w) => [w.id, w]));
+
+  const sentencesByWord = new Map<string, Sentence[]>();
+  for (const s of sentences) {
+    if (!wordsById.has(s.wordId)) continue;
+    const list = sentencesByWord.get(s.wordId) ?? [];
+    list.push(s);
+    sentencesByWord.set(s.wordId, list);
+  }
+
+  const keepCard = (cardKey: CardKey): boolean => {
+    const p = progress.get(cardKey);
+    if (scope.type === 'difficult' && !p?.difficult) return false;
+    if (onlyNotMastered && masteryOf(p) === 'mastered') return false;
+    return true;
+  };
+
+  let cards: StudyCard[] = [];
+
+  if (mode === 'words') {
+    const wordCards = scopedWords
+      .map<StudyCard>((w) => ({ cardKey: wordKey(w.id), kind: 'word', wordId: w.id, word: w }))
+      .filter((c) => keepCard(c.cardKey));
+    cards = shuffle ? shuffleArray(wordCards, rng) : wordCards;
+  } else if (mode === 'sentences') {
+    const sentCards: StudyCard[] = [];
+    for (const s of sentences) {
+      const w = wordsById.get(s.wordId);
+      if (!w) continue;
+      const card: StudyCard = {
+        cardKey: sentenceKey(s.id),
+        kind: 'sentence',
+        wordId: w.id,
+        word: w,
+        sentence: s,
+      };
+      if (keepCard(card.cardKey)) sentCards.push(card);
+    }
+    cards = shuffle ? shuffleArray(sentCards, rng) : sentCards;
+  } else {
+    // Tryb łączony: słowa (losowane), a każde zdanie umieszczane losowo PO swoim słowie
+    // (w oknie do 4 kart dalej – więc nie zawsze bezpośrednio za słowem, ale zawsze z nim powiązane).
+    const orderedWords = shuffle ? shuffleArray(scopedWords, rng) : [...scopedWords];
+    const queue: StudyCard[] = [];
+
+    for (const w of orderedWords) {
+      const wCard: StudyCard = { cardKey: wordKey(w.id), kind: 'word', wordId: w.id, word: w };
+      if (keepCard(wCard.cardKey)) queue.push(wCard);
+    }
+
+    if (!shuffle) {
+      // Bez losowania: słowo, a po nim jego zdania.
+      const out: StudyCard[] = [];
+      for (const w of orderedWords) {
+        const wCard: StudyCard = { cardKey: wordKey(w.id), kind: 'word', wordId: w.id, word: w };
+        if (keepCard(wCard.cardKey)) out.push(wCard);
+        for (const s of sentencesByWord.get(w.id) ?? []) {
+          const sCard: StudyCard = { cardKey: sentenceKey(s.id), kind: 'sentence', wordId: w.id, word: w, sentence: s };
+          if (keepCard(sCard.cardKey)) out.push(sCard);
+        }
+      }
+      cards = out;
+    } else {
+      // Z losowaniem: każde zdanie danego słowa wstawiamy w losowej kolejności
+      // od pozycji tuż za słowem (albo od początku, gdy samo słowo było odfiltrowane).
+      const sentenceQueue: StudyCard[] = [];
+      for (const w of orderedWords) {
+        const list = shuffleArray(sentencesByWord.get(w.id) ?? [], rng);
+        for (const s of list) {
+          const sCard: StudyCard = { cardKey: sentenceKey(s.id), kind: 'sentence', wordId: w.id, word: w, sentence: s };
+          if (keepCard(sCard.cardKey)) sentenceQueue.push(sCard);
+        }
+      }
+      const shuffledSentences = shuffleArray(sentenceQueue, rng);
+      for (const sCard of shuffledSentences) {
+        const wordIdx = queue.findIndex((c) => c.kind === 'word' && c.wordId === sCard.wordId);
+        const minIdx = wordIdx >= 0 ? wordIdx + 1 : 0;
+        const maxIdx = wordIdx >= 0 ? Math.min(queue.length, wordIdx + 5) : queue.length;
+        const insertAt = minIdx + Math.floor(rng() * (maxIdx - minIdx + 1));
+        queue.splice(insertAt, 0, sCard);
+      }
+      cards = queue;
+    }
+  }
+
+  if (limit && limit > 0 && cards.length > limit) {
+    if (mode === 'both' && shuffle) {
+      // Przy limicie w trybie łączonym bierzemy pierwsze `limit` kart,
+      // zachowując spójność kolejności (słowa i powiązane zdania, które zdążyły się pojawić).
+      return cards.slice(0, limit);
+    }
+    return cards.slice(0, limit);
+  }
+  return cards;
+}

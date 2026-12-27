@@ -1,0 +1,90 @@
+import { describe, expect, it } from 'vitest';
+import { buildSessionCards } from './buildSession';
+import type { CardKey, Progress, Sentence, Word } from '../model/types';
+import { sentenceKey, wordKey } from '../model/types';
+
+function makeWord(id: string, hanzi: string, hskLevel: number | null = 1, topics: string[] = []): Word {
+  return { id, hanzi, pinyin: '', meaningPl: '', extraMeanings: '', hskLevel, topics, notes: '', createdAt: Number(id.replace(/\D/g, '')) || 0, updatedAt: 0 };
+}
+
+function makeSentence(id: string, wordId: string, hanzi: string): Sentence {
+  return { id, wordId, hanzi, pinyin: '', translationPl: '', notes: '', createdAt: 0, updatedAt: 0 };
+}
+
+/** Prosty deterministyczny generator liczb losowych (LCG) dla powtarzalnych testów. */
+function seededRng(seed = 42): () => number {
+  let s = seed;
+  return () => {
+    s = (s * 1664525 + 1013904223) % 4294967296;
+    return s / 4294967296;
+  };
+}
+
+describe('buildSessionCards', () => {
+  const words = [makeWord('w1', '学', 1, ['szkoła']), makeWord('w2', '吃', 1, ['jedzenie']), makeWord('w3', '谢谢', 1, [])];
+  const sentences = [
+    makeSentence('s1', 'w1', '他是学生。'),
+    makeSentence('s2', 'w1', '我在学中文。'),
+    makeSentence('s3', 'w2', '我想吃饺子。'),
+  ];
+  const emptyProgress = new Map<CardKey, Progress>();
+
+  it('pusta biblioteka daje pustą sesję', () => {
+    expect(buildSessionCards({ words: [], sentences: [], progress: emptyProgress, mode: 'both', scope: { type: 'all' } })).toEqual([]);
+  });
+
+  it('tryb samych słów nie pokazuje żadnych zdań', () => {
+    const cards = buildSessionCards({ words, sentences, progress: emptyProgress, mode: 'words', scope: { type: 'all' } });
+    expect(cards).toHaveLength(3);
+    expect(cards.every((c) => c.kind === 'word')).toBe(true);
+  });
+
+  it('tryb samych zdań nie pokazuje słów jako kart, ale zachowuje powiązanie wordId', () => {
+    const cards = buildSessionCards({ words, sentences, progress: emptyProgress, mode: 'sentences', scope: { type: 'all' } });
+    expect(cards).toHaveLength(3);
+    expect(cards.every((c) => c.kind === 'sentence')).toBe(true);
+    expect(cards.find((c) => c.sentence?.id === 's1')?.wordId).toBe('w1');
+    expect(cards.find((c) => c.sentence?.id === 's3')?.word.hanzi).toBe('吃');
+  });
+
+  it('tryb łączony uwzględnia oba typy i słowo bez zdań', () => {
+    const cards = buildSessionCards({ words, sentences, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, rng: seededRng(1) });
+    expect(cards).toHaveLength(6);
+    expect(cards.filter((c) => c.kind === 'word')).toHaveLength(3);
+    expect(cards.filter((c) => c.kind === 'sentence')).toHaveLength(3);
+    expect(cards.some((c) => c.kind === 'word' && c.wordId === 'w3')).toBe(true);
+  });
+
+  it('losowanie zachowuje powiązania i umieszcza zdania po swoim słowie', () => {
+    const cardsA = buildSessionCards({ words, sentences, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, shuffle: true, rng: seededRng(1) });
+    const cardsB = buildSessionCards({ words, sentences, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, shuffle: true, rng: seededRng(99) });
+
+    // Dwa różne seedy dają różną kolejność
+    expect(cardsA.map((c) => c.cardKey)).not.toEqual(cardsB.map((c) => c.cardKey));
+
+    // W każdej kolejności relacja wordId jest zachowana i każde zdanie jest PO swoim słowie
+    for (const cards of [cardsA, cardsB]) {
+      for (const s of sentences) {
+        const wIdx = cards.findIndex((c) => c.cardKey === wordKey(s.wordId));
+        const sIdx = cards.findIndex((c) => c.cardKey === sentenceKey(s.id));
+        expect(wIdx).toBeGreaterThanOrEqual(0);
+        expect(sIdx).toBeGreaterThan(wIdx);
+        expect(cards[sIdx].wordId).toBe(s.wordId);
+      }
+    }
+  });
+
+  it('filtruje po zakresie zestawu, trudnych fiszkach i limicie', () => {
+    const progress = new Map<CardKey, Progress>([
+      [sentenceKey('s2'), { cardKey: sentenceKey('s2'), kind: 'sentence', knownCount: 0, unknownCount: 1, streak: 0, lastReviewedAt: 1, difficult: true }],
+    ]);
+    const deckCards = buildSessionCards({ words, sentences, progress, mode: 'both', scope: { type: 'deck', deckId: 'd1', wordIds: ['w2'] } });
+    expect(deckCards.map((c) => c.cardKey).sort()).toEqual([sentenceKey('s3'), wordKey('w2')].sort());
+
+    const diffCards = buildSessionCards({ words, sentences, progress, mode: 'both', scope: { type: 'difficult' } });
+    expect(diffCards.map((c) => c.cardKey)).toEqual([sentenceKey('s2')]);
+
+    const limited = buildSessionCards({ words, sentences, progress, mode: 'words', scope: { type: 'all' }, limit: 2 });
+    expect(limited).toHaveLength(2);
+  });
+});
