@@ -103,7 +103,14 @@ export function SettingsPage() {
         <h2>Synchronizacja (komputer ↔ telefon)</h2>
         <p className="muted small">
           Darmowa, prywatna synchronizacja przez <strong>sekretny GitHub Gist</strong> (bez własnego serwera).
-          Wklej token GitHub z uprawnieniem wyłącznie <code>gist</code>. Przy pierwszym kliknięciu aplikacja utworzy prywatny Gist i poda jego ID — wpisz ten sam token i ID na telefonie.
+          Wklej token GitHub z uprawnieniem wyłącznie <code>gist</code>. Przy pierwszym kliknięciu aplikacja utworzy prywatny Gist i poda jego ID — wpisz ten sam token i ID na telefonie.{' '}
+          <a
+            href="https://github.com/settings/tokens/new?scopes=gist&description=Fiszki+Chinski"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Wygeneruj token na GitHub ↗
+          </a>
         </p>
         <label>Token GitHub (zakres: gist)
           <input
