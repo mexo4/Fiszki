@@ -1,18 +1,27 @@
 import type { FiszkiDB } from '../db/database';
 import { normalizeTopics } from '../db/library';
 import { addWordsToDeck, createDeck } from '../db/decks';
-import { generatePinyin, lookupWordSync } from '../autofill/dict';
+import { generatePinyin, hasChinese, lookupWordSync } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
 import { newId } from '../model/id';
-import { ANKI_LIBRARY_ID, PRIVATE_LIBRARY_ID, type Sentence, type Word } from '../model/types';
+import {
+  ANKI_LIBRARY_ID,
+  PRIVATE_LIBRARY_ID,
+  sentenceWordIds,
+  type Sentence,
+  type Word,
+} from '../model/types';
 
 /**
  * IMPORT DANYCH (CSV / TSV oraz .apkg)
  * ------------------------------------
- * Wspólny typ `ImportPreview` i funkcja `executeImport` obsługują oba źródła:
- *  - pliki/tekst CSV/TSV (w tym eksport Anki „Notes in Plain Text”),
- *  - bezpośredni import archiwów Anki `.apkg` (patrz `apkgImport.ts`).
+ * - Obsługuje zarówno czyste CSV/TSV, eksport Anki (Notes i Cards in Plain Text),
+ *   jak i bezpośrednie archiwa `.apkg` (`apkgImport.ts`).
+ * - Zdanie może być połączone z wieloma słowami (`parentWordHanzis`), z limitem
+ *   domyślnie `MAX_AUTO_SENTENCES_PER_WORD = 2` zdań na jedno słowo.
  */
+
+export const MAX_AUTO_SENTENCES_PER_WORD = 2;
 
 export type Delimiter = ',' | '\t' | ';';
 
@@ -59,7 +68,8 @@ export interface PreviewWordItem {
 
 export interface PreviewSentenceItem {
   rowNumber: number;
-  parentWordHanzi: string;
+  parentWordHanzi: string; // główne słowo
+  parentWordHanzis?: string[]; // wszystkie powiązane słowa (może być kilka!)
   hanzi: string;
   pinyin: string;
   translationPl: string;
@@ -102,12 +112,87 @@ export function cleanAnkiText(value: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 
-  // Jeśli w polu jest para „trad: ... hans: ...”, zostawiamy uproszczone znaki (hans).
   const hansMatch = s.match(/hans:\s*(.+)$/i);
   if (hansMatch) {
     s = hansMatch[1].trim();
   }
   return s;
+}
+
+/** Wyciąga powiązane słowo i czyste tłumaczenie z połączonego pola Anki (np. `Wǒ shì lǎoshī. I'm a teacher. 我 -- ...`). */
+function parseCombinedAnkiBack(raw: string): { pinyin: string; translation: string; linkedWord: string } {
+  let linkedWord = '';
+  let body = raw;
+  const wordHint = raw.match(/([\u3400-\u9fff]+)\s*--/);
+  if (wordHint) {
+    linkedWord = wordHint[1].trim();
+    body = raw.slice(0, wordHint.index).trim();
+  }
+  // Jeśli w polu jest pinyin ze znakami tonów przed tłumaczeniem: spróbuj rozdzielić po pierwszym zdaniu pinyinu.
+  const hasToneMarks = /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(body);
+  if (hasToneMarks) {
+    const m = body.match(/^([^.!?]+[.!?])\s+(.+)$/);
+    if (m && /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(m[1])) {
+      return { pinyin: m[1].trim(), translation: m[2].trim(), linkedWord };
+    }
+  }
+  return { pinyin: '', translation: body.trim(), linkedWord };
+}
+
+/**
+ * Przypisuje zdaniom powiązane słowa (może być kilka słów na jedno zdanie!),
+ * pilnując limitu `maxPerWord` (domyślnie 2) zdań na jedno słowo.
+ */
+export function assignSentenceLinks(
+  sentences: Array<{
+    hanzi: string;
+    explicitParents: string[];
+  }>,
+  availableWordHanzis: string[],
+  existingCounts?: Map<string, number>,
+  maxPerWord = MAX_AUTO_SENTENCES_PER_WORD,
+): string[][] {
+  const uniqueWords = [...new Set(availableWordHanzis.filter(Boolean))];
+  const wordSet = new Set(uniqueWords);
+  // Preferuj dłuższe (bardziej konkretne) słowa.
+  const sortedWords = [...uniqueWords].sort((a, b) => b.length - a.length);
+  const counts = new Map<string, number>(existingCounts ?? []);
+
+  return sentences.map((s) => {
+    const linked: string[] = [];
+    const addIfAllowed = (w: string, allowOverCap = false): boolean => {
+      if (!w || !wordSet.has(w) || linked.includes(w)) return false;
+      const cur = counts.get(w) ?? 0;
+      if (!allowOverCap && cur >= maxPerWord) return false;
+      linked.push(w);
+      counts.set(w, cur + 1);
+      return true;
+    };
+
+    // 1. Najpierw jawnie wskazane słowo (np. pogrubione w Anki lub z kolumny wordHanzi), jeśli mieści się w limicie.
+    for (const p of s.explicitParents) {
+      addIfAllowed(p, false);
+    }
+
+    // 2. Dopasuj też inne pasujące słowa występujące w treści zdania (najpierw te z 0 zdaniami, potem 1, stop przy limicie 2!).
+    const matches = sortedWords
+      .filter((w) => !linked.includes(w) && s.hanzi.includes(w))
+      .sort((a, b) => (counts.get(a) ?? 0) - (counts.get(b) ?? 0));
+
+    for (const w of matches) {
+      addIfAllowed(w, false);
+    }
+
+    // 3. Jeśli wszystkie słowa w zdaniu osiągnęły już limit 2, a zdanie ma jawnego rodzica,
+    //    zachowujemy jawnego rodzica tylko jako rezerwowe powiązanie (albo zostawiamy puste, gdy to nadmiar).
+    if (linked.length === 0) {
+      for (const p of s.explicitParents) {
+        if (addIfAllowed(p, true)) break;
+      }
+    }
+
+    return linked;
+  });
 }
 
 /** Automatycznie zgaduje separator (pomijając linie `#...` z nagłówka eksportu Anki). */
@@ -131,7 +216,6 @@ export function parseDelimitedText(raw: string, forcedDelimiter?: Delimiter): Pa
   const text = raw.replace(/^\uFEFF/, '');
   let delimiter = forcedDelimiter;
 
-  // Anki w pierwszej linii podaje np. `#separator:tab`.
   if (!delimiter) {
     const sepLine = text.match(/^#separator:\s*(\w+)/im);
     if (sepLine) {
@@ -166,7 +250,6 @@ export function parseDelimitedText(raw: string, forcedDelimiter?: Delimiter): Pa
       if (ch === '\r' && text[i + 1] === '\n') i++;
       row.push(field.trim());
       const firstCell = row[0] ?? '';
-      // Pomijamy puste wiersze oraz dyrektywy Anki typu `#separator:tab`, `#html:true`.
       if (row.some((c) => c !== '') && !firstCell.startsWith('#')) {
         rows.push(row);
       }
@@ -220,6 +303,9 @@ export function guessMapping(table: ParsedTable): ImportMapping {
       else if (/notat|note/.test(h)) columns.push('wordNotes');
       else columns.push('ignore');
     }
+  } else if (table.columnCount === 2) {
+    // 2-kolumnowy eksport z Anki (przód \t tył)
+    columns.push('wordHanzi', 'wordMeaningPl');
   } else {
     const fallback: ImportField[] = ['wordHanzi', 'wordPinyin', 'wordMeaningPl', 'sentenceHanzi', 'sentencePinyin', 'sentenceTranslationPl'];
     for (let i = 0; i < table.columnCount; i++) columns.push(fallback[i] ?? 'ignore');
@@ -238,11 +324,19 @@ export function buildImportPreview(
   table: ParsedTable,
   mapping: ImportMapping,
   existingWords: Word[],
+  maxSentencesPerWord = MAX_AUTO_SENTENCES_PER_WORD,
 ): ImportPreview {
   const existingSet = new Set(existingWords.map((w) => w.hanzi.trim()));
   const seenInImport = new Set<string>();
   const words: PreviewWordItem[] = [];
-  const sentences: PreviewSentenceItem[] = [];
+  const rawSentences: Array<{
+    rowNumber: number;
+    explicitParents: string[];
+    hanzi: string;
+    pinyin: string;
+    translationPl: string;
+    notes: string;
+  }> = [];
   const errors: string[] = [];
 
   const startIdx = mapping.hasHeader ? 1 : 0;
@@ -272,36 +366,41 @@ export function buildImportPreview(
     const sTrans = get('sentenceTranslationPl');
     const sNotes = get('sentenceNotes');
 
+    // Pomijamy karty „Listen.” i odwrotne (angielski→chiński bez znaków chińskich z przodu) z eksportów kart Anki.
+    if (!isMarkedSentence && !sHanzi && mapping.defaultRowKind === 'auto') {
+      if (/^listen\.?$/i.test(wHanzi) || (wHanzi && !hasChinese(wHanzi))) {
+        continue;
+      }
+    }
+
     const hasSentenceCol = mapping.columns.includes('sentenceHanzi');
     const looksLikeStandaloneSentence =
       mapping.defaultRowKind === 'auto' &&
       !hasSentenceCol &&
       !isMarkedWord &&
       /[。！？!?]/.test(wHanzi) &&
-      wHanzi.length > 3;
+      wHanzi.length > 2;
 
     if (isMarkedSentence || mapping.defaultRowKind === 'sentence' || looksLikeStandaloneSentence) {
       const hanzi = sHanzi || wHanzi;
-      const parent = sHanzi ? wHanzi : '';
+      const explicitParent = sHanzi ? wHanzi : '';
       if (!hanzi) { errors.push(`Wiersz ${rowNumber}: brak treści zdania.`); continue; }
-      const effectivePinyin = sPinyin || (looksLikeStandaloneSentence ? wPinyin : '') || generatePinyin(hanzi);
-      const effectiveTrans = sTrans || (looksLikeStandaloneSentence ? wMeaning : '');
-      const warnings: string[] = [];
-      if (!effectivePinyin) warnings.push('brak pinyinu');
-      if (!effectiveTrans) warnings.push('brak tłumaczenia');
-      const allKnown = [...new Set([...existingSet, ...seenInImport])].sort((a, b) => b.length - a.length);
-      const resolvedParent = parent || (looksLikeStandaloneSentence ? allKnown.find((w) => hanzi.includes(w)) ?? '' : '');
-      const missingParent = !resolvedParent || (!existingSet.has(resolvedParent) && !seenInImport.has(resolvedParent));
-      if (missingParent) warnings.push(resolvedParent ? `nie znaleziono słowa „${resolvedParent}”` : 'brak powiązanego słowa');
-      sentences.push({
+
+      const combined = looksLikeStandaloneSentence
+        ? parseCombinedAnkiBack(wMeaning || wPinyin)
+        : { pinyin: '', translation: '', linkedWord: '' };
+
+      const effectivePinyin = sPinyin || combined.pinyin || (looksLikeStandaloneSentence && !wMeaning ? '' : wPinyin) || generatePinyin(hanzi);
+      const effectiveTrans = sTrans || combined.translation || (looksLikeStandaloneSentence ? wMeaning : '');
+      const explicitParents = [explicitParent, combined.linkedWord].filter(Boolean);
+
+      rawSentences.push({
         rowNumber,
-        parentWordHanzi: resolvedParent,
+        explicitParents,
         hanzi,
         pinyin: effectivePinyin,
         translationPl: effectiveTrans,
         notes: sNotes,
-        missingParent,
-        warnings,
       });
       continue;
     }
@@ -310,7 +409,6 @@ export function buildImportPreview(
       const warnings: string[] = [];
       const hsk = parseHskCell(wHskRaw);
       if (hsk.warning) warnings.push(hsk.warning);
-      // Automatyczne uzupełnianie pinyin, HSK i tematów ze słownika offline podczas importu CSV/TSV!
       const offline = lookupWordSync(wHanzi);
       const finalPinyin = wPinyin || offline.pinyin || generatePinyin(wHanzi);
       const finalHsk = hsk.value ?? offline.hskLevel;
@@ -340,30 +438,48 @@ export function buildImportPreview(
     }
 
     if (!isMarkedWord && sHanzi) {
-      const warnings: string[] = [];
-      if (!sPinyin) warnings.push('brak pinyinu');
-      if (!sTrans) warnings.push('brak tłumaczenia');
-      const missingParent = !wHanzi || (!existingSet.has(wHanzi) && !seenInImport.has(wHanzi));
-      if (missingParent) warnings.push('brak powiązanego słowa');
-      sentences.push({
+      rawSentences.push({
         rowNumber,
-        parentWordHanzi: wHanzi,
+        explicitParents: wHanzi ? [wHanzi] : [],
         hanzi: sHanzi,
-        pinyin: sPinyin,
+        pinyin: sPinyin || generatePinyin(sHanzi),
         translationPl: sTrans,
         notes: sNotes,
-        missingParent,
-        warnings,
       });
     }
   }
+
+  // Połącz zdania ze słowami (z obsługą wielu słów na zdanie i limitem 2 zdań na słowo!).
+  const allAvailableWords = [...new Set([...existingSet, ...seenInImport])];
+  const links = assignSentenceLinks(rawSentences, allAvailableWords, undefined, maxSentencesPerWord);
+
+  const sentences: PreviewSentenceItem[] = rawSentences.map((s, idx) => {
+    const linkedWords = links[idx] ?? [];
+    const primary = linkedWords[0] ?? s.explicitParents[0] ?? '';
+    const missingParent = linkedWords.length === 0;
+    const warnings: string[] = [];
+    if (!s.pinyin) warnings.push('brak pinyinu');
+    if (!s.translationPl) warnings.push('brak tłumaczenia');
+    if (missingParent) warnings.push(primary ? `nie znaleziono słowa „${primary}”` : 'brak powiązanego słowa');
+    return {
+      rowNumber: s.rowNumber,
+      parentWordHanzi: primary,
+      parentWordHanzis: linkedWords,
+      hanzi: s.hanzi,
+      pinyin: s.pinyin,
+      translationPl: s.translationPl,
+      notes: s.notes,
+      missingParent,
+      warnings,
+    };
+  });
 
   return { words, sentences, errors };
 }
 
 /**
- * Zapisuje zatwierdzony podgląd do bazy w JEDNEJ zbiorczej transakcji (`bulkAdd`),
- * dzięki czemu import kilkuset fiszek trwa ułamek sekundy.
+ * Zapisuje zatwierdzony podgląd do bazy w JEDNEJ zbiorczej transakcji (`bulkAdd`).
+ * Każde zdanie zapisuje wszystkie powiązane słowa (`wordIds`), bez duplikowania karty zdania.
  */
 export async function executeImport(
   db: FiszkiDB,
@@ -412,18 +528,41 @@ export async function executeImport(
     deckWordIds.push(id);
   }
 
+  // Sprawdź istniejące zdania (unikanie duplikowania identycznych zdań) oraz liczniki na słowo.
+  const existingSentences = await db.sentences.toArray();
+  const existingSentenceHanzi = new Set(existingSentences.map((s) => s.hanzi.trim()));
+  const countPerWordId = new Map<string, number>();
+  for (const s of existingSentences) {
+    for (const wid of sentenceWordIds(s)) {
+      countPerWordId.set(wid, (countPerWordId.get(wid) ?? 0) + 1);
+    }
+  }
+
   for (let i = 0; i < preview.sentences.length; i++) {
     const s = preview.sentences[i];
-    const parentId = wordIdByHanzi.get(s.parentWordHanzi.trim());
-    if (!parentId) {
+    const hanzi = s.hanzi.trim();
+    if (!hanzi) continue;
+    if (options.skipDuplicates && existingSentenceHanzi.has(hanzi)) continue;
+
+    const parentHanzis = s.parentWordHanzis && s.parentWordHanzis.length > 0
+      ? s.parentWordHanzis
+      : (s.parentWordHanzi ? [s.parentWordHanzi] : []);
+    const resolvedIds = [...new Set(parentHanzis.map((h) => wordIdByHanzi.get(h.trim())).filter((x): x is string => Boolean(x)))];
+
+    if (resolvedIds.length === 0) {
       errors.push(`Wiersz ${s.rowNumber}: pominięto zdanie „${s.hanzi}” — brak słowa „${s.parentWordHanzi || '?'}”.`);
       continue;
     }
-    const hanzi = s.hanzi.trim();
-    if (!hanzi) continue;
+
+    existingSentenceHanzi.add(hanzi);
+    for (const wid of resolvedIds) {
+      countPerWordId.set(wid, (countPerWordId.get(wid) ?? 0) + 1);
+    }
+
     sentencesToInsert.push({
       id: newId(),
-      wordId: parentId,
+      wordId: resolvedIds[0],
+      wordIds: resolvedIds,
       hanzi,
       pinyin: s.pinyin.trim(),
       translationPl: s.translationPl.trim(),

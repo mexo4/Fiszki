@@ -1,5 +1,5 @@
 import type { FiszkiDB } from './database';
-import { PRIVATE_LIBRARY_ID, sentenceKey, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
+import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
 import { newId } from '../model/id';
 
 /**
@@ -104,12 +104,29 @@ export async function deleteWord(db: FiszkiDB, id: string): Promise<void> {
 export async function deleteWordsBulk(db: FiszkiDB, ids: string[]): Promise<void> {
   if (ids.length === 0) return;
   const uniqueIds = [...new Set(ids)];
+  const removedSet = new Set(uniqueIds);
   await db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.deckItems], async () => {
-    const sentenceIds = (await db.sentences.where('wordId').anyOf(uniqueIds).primaryKeys()) as string[];
-    const keys = [...uniqueIds.map(wordKey), ...sentenceIds.map(sentenceKey)];
+    const affected = await db.sentences.where('wordIds').anyOf(uniqueIds).toArray();
+    const byPrimary = await db.sentences.where('wordId').anyOf(uniqueIds).toArray();
+    const seen = new Map<string, Sentence>();
+    for (const s of [...affected, ...byPrimary]) seen.set(s.id, s);
+
+    const sentenceIdsToDelete: string[] = [];
+    const sentencesToUpdate: Sentence[] = [];
+    for (const s of seen.values()) {
+      const remaining = sentenceWordIds(s).filter((wid) => !removedSet.has(wid));
+      if (remaining.length === 0) {
+        sentenceIdsToDelete.push(s.id);
+      } else {
+        sentencesToUpdate.push({ ...s, wordId: remaining[0], wordIds: remaining, updatedAt: Date.now() });
+      }
+    }
+
+    const keys = [...uniqueIds.map(wordKey), ...sentenceIdsToDelete.map(sentenceKey)];
     await db.progress.bulkDelete(keys);
     await db.reviews.where('cardKey').anyOf(keys).delete();
-    await db.sentences.bulkDelete(sentenceIds);
+    if (sentenceIdsToDelete.length > 0) await db.sentences.bulkDelete(sentenceIdsToDelete);
+    if (sentencesToUpdate.length > 0) await db.sentences.bulkPut(sentencesToUpdate);
     await db.deckItems.where('wordId').anyOf(uniqueIds).delete();
     await db.words.bulkDelete(uniqueIds);
   });
@@ -212,16 +229,18 @@ export async function unhideNextWords(db: FiszkiDB, count: number, libraryId?: s
 export async function addSentence(
   db: FiszkiDB,
   wordId: string,
-  input: SentenceInput,
+  input: SentenceInput & { extraWordIds?: string[] },
   now = Date.now(),
 ): Promise<Sentence> {
   const hanzi = input.hanzi?.trim() ?? '';
   if (!hanzi) throw new ValidationError('Zdanie musi mieć tekst po chińsku.');
   const word = await db.words.get(wordId);
   if (!word) throw new ValidationError('Nie można dodać zdania: słowo nie istnieje.');
+  const allWordIds = [...new Set([wordId, ...(input.extraWordIds ?? [])])];
   const sentence: Sentence = {
     id: newId(),
     wordId,
+    wordIds: allWordIds,
     hanzi,
     pinyin: input.pinyin?.trim() ?? '',
     translationPl: input.translationPl?.trim() ?? '',
@@ -236,16 +255,21 @@ export async function addSentence(
 export async function updateSentence(
   db: FiszkiDB,
   id: string,
-  patch: Partial<SentenceInput> & { wordId?: string },
+  patch: Partial<SentenceInput> & { wordId?: string; wordIds?: string[] },
 ): Promise<Sentence> {
   const existing = await db.sentences.get(id);
   if (!existing) throw new ValidationError('Nie znaleziono zdania.');
   if (patch.wordId !== undefined && !(await db.words.get(patch.wordId))) {
     throw new ValidationError('Wskazane słowo nie istnieje.');
   }
+  const nextWordId = patch.wordId ?? existing.wordId;
+  const nextWordIds = patch.wordIds
+    ? [...new Set([nextWordId, ...patch.wordIds])]
+    : [...new Set([nextWordId, ...sentenceWordIds(existing).filter((x) => x !== existing.wordId || nextWordId === existing.wordId)])];
   const updated: Sentence = {
     ...existing,
-    wordId: patch.wordId ?? existing.wordId,
+    wordId: nextWordId,
+    wordIds: nextWordIds,
     hanzi: patch.hanzi !== undefined ? patch.hanzi.trim() : existing.hanzi,
     pinyin: patch.pinyin !== undefined ? patch.pinyin.trim() : existing.pinyin,
     translationPl: patch.translationPl !== undefined ? patch.translationPl.trim() : existing.translationPl,
@@ -266,9 +290,70 @@ export async function deleteSentence(db: FiszkiDB, id: string): Promise<void> {
   });
 }
 
-/** Zdania danego słowa, posortowane wg kolejności dodania. */
+/** Zdania powiązane z danym słowem (również wielokrotne powiązania), posortowane wg kolejności dodania. */
 export async function sentencesOfWord(db: FiszkiDB, wordId: string): Promise<Sentence[]> {
-  return db.sentences.where('wordId').equals(wordId).sortBy('createdAt');
+  const [byMulti, byPrimary] = await Promise.all([
+    db.sentences.where('wordIds').equals(wordId).toArray(),
+    db.sentences.where('wordId').equals(wordId).toArray(),
+  ]);
+  const map = new Map<string, Sentence>();
+  for (const s of [...byMulti, ...byPrimary]) map.set(s.id, s);
+  return [...map.values()].sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Automatycznie łączy istniejące zdania z pasującymi słowami w bibliotece,
+ * z limitem maksymalnie `maxPerWord` (domyślnie 2) zdań na jedno słowo.
+ * Jedno zdanie może być powiązane z wieloma słowami (bez duplikowania fiszki zdania).
+ */
+export async function autoLinkSentencesToWords(
+  db: FiszkiDB,
+  maxPerWord = 2,
+): Promise<{ linkedPairs: number; updatedSentences: number }> {
+  return db.transaction('rw', [db.words, db.sentences], async () => {
+    const [words, sentences] = await Promise.all([
+      db.words.orderBy('createdAt').toArray(),
+      db.sentences.orderBy('createdAt').toArray(),
+    ]);
+    const countPerWord = new Map<string, number>();
+    for (const s of sentences) {
+      for (const wid of sentenceWordIds(s)) {
+        countPerWord.set(wid, (countPerWord.get(wid) ?? 0) + 1);
+      }
+    }
+
+    // Najpierw dłuższe (bardziej konkretne) słowa, potem krótsze.
+    const sortedWords = [...words].sort((a, b) => b.hanzi.length - a.hanzi.length);
+    const toSave: Sentence[] = [];
+    let linkedPairs = 0;
+    const now = Date.now();
+
+    for (const s of sentences) {
+      const currentIds = new Set(sentenceWordIds(s));
+      let changed = false;
+
+      // Preferuj słowa, które mają jeszcze 0 zdań, potem 1 (do limitu `maxPerWord`).
+      const matching = sortedWords
+        .filter((w) => !currentIds.has(w.id) && w.hanzi.length > 0 && s.hanzi.includes(w.hanzi))
+        .sort((a, b) => (countPerWord.get(a.id) ?? 0) - (countPerWord.get(b.id) ?? 0));
+
+      for (const w of matching) {
+        const curCount = countPerWord.get(w.id) ?? 0;
+        if (curCount >= maxPerWord) continue;
+        currentIds.add(w.id);
+        countPerWord.set(w.id, curCount + 1);
+        linkedPairs++;
+        changed = true;
+      }
+
+      if (changed) {
+        toSave.push({ ...s, wordIds: [...currentIds], updatedAt: now });
+      }
+    }
+
+    if (toSave.length > 0) await db.sentences.bulkPut(toSave);
+    return { linkedPairs, updatedSentences: toSave.length };
+  });
 }
 
 /** Słowo wraz ze zdaniami (np. do widoku szczegółów). */

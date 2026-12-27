@@ -224,17 +224,20 @@ export function StudyPage() {
     setPhase('session');
   }, [library]);
 
-  const startSession = useCallback((overrideMode?: StudyMode) => {
+  const startSession = useCallback((overrideMode?: StudyMode, overrideLimit?: number | null) => {
     if (!library) return;
     const scope = resolveScope();
+    const effectiveLimit = overrideLimit !== undefined
+      ? overrideLimit
+      : (limit.trim() ? Math.max(1, Number(limit)) : null);
     const cards = buildSessionCards({
       words: library.words,
       sentences: library.sentences,
       progress: library.pMap,
       mode: overrideMode ?? mode,
       scope,
-      shuffle,
-      limit: limit.trim() ? Math.max(1, Number(limit)) : null,
+      shuffle: overrideLimit !== undefined ? true : shuffle,
+      limit: effectiveLimit,
       onlyNotMastered,
       includeHidden,
       libraryIds: selectedLibraryIds.length > 0 ? selectedLibraryIds : undefined,
@@ -429,6 +432,39 @@ export function StudyPage() {
   }, [
     roundAnswers, allAnswersCount, masteredKeys, unknownCardsOverall, index,
     persistSessionSnapshot, sessionId, round, initialQueue, queue, roundBanner, shuffle, autoRelapse,
+  ]);
+
+  const handleShuffleRemaining = useCallback(() => {
+    const remaining = queue.slice(index);
+    if (remaining.length <= 1) return;
+    stopSpeech();
+    const currentKey = remaining[0].cardKey;
+    const shuffled = shuffleArray(remaining);
+    // Upewnij się, że po kliknięciu „Losuj” natychmiast pojawi się inna fiszka.
+    if (shuffled[0].cardKey === currentKey) {
+      const swapIdx = 1 + Math.floor(Math.random() * (shuffled.length - 1));
+      [shuffled[0], shuffled[swapIdx]] = [shuffled[swapIdx], shuffled[0]];
+    }
+    const nextQueue = [...queue.slice(0, index), ...shuffled];
+    setQueue(nextQueue);
+    setFlipped(false);
+    persistSessionSnapshot({
+      sessionId,
+      round,
+      index,
+      initialQueue,
+      queue: nextQueue,
+      masteredKeys,
+      roundUnknownKeys: roundAnswers.filter((a) => a.result === 'unknown').map((a) => a.card.cardKey),
+      unknownOverallKeys: [...unknownCardsOverall.keys()],
+      allAnswersCount,
+      roundBanner,
+      shuffle: true,
+      autoRelapse,
+    });
+  }, [
+    queue, index, persistSessionSnapshot, sessionId, round, initialQueue,
+    masteredKeys, roundAnswers, unknownCardsOverall, allAnswersCount, roundBanner, autoRelapse,
   ]);
 
   const handleToggleDifficult = useCallback(async () => {
@@ -627,6 +663,9 @@ export function StudyPage() {
             {configError && <p className="error" role="alert">{configError}</p>}
             <div className="actions">
               <button className="btn primary" type="button" onClick={() => startSession()}>Start sesji</button>
+              <button className="btn" type="button" onClick={() => startSession(undefined, 10)}>Wylosuj 10</button>
+              <button className="btn" type="button" onClick={() => startSession(undefined, 20)}>Wylosuj 20</button>
+              <button className="btn" type="button" onClick={() => startSession(undefined, null)}>Wylosuj wszystkie</button>
             </div>
           </div>
         )}
@@ -799,6 +838,17 @@ export function StudyPage() {
               </button>
             </div>
           )}
+
+          <button
+            type="button"
+            className="icon-btn shuffle-btn"
+            aria-label="Wylosuj inną fiszkę teraz"
+            title="Wylosuj inną fiszkę teraz (przemieszaj pozostałe)"
+            disabled={queue.length - index <= 1}
+            onClick={handleShuffleRemaining}
+          >
+            🔀
+          </button>
 
           <Link
             to={`/slowo/${currentCard.wordId}`}

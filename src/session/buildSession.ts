@@ -1,4 +1,4 @@
-import { sentenceKey, wordKey, wordLibraryId, type CardKey, type CardKind, type Progress, type Sentence, type Word } from '../model/types';
+import { sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type CardKey, type CardKind, type Progress, type Sentence, type Word } from '../model/types';
 import { masteryOf } from '../model/mastery';
 
 /**
@@ -100,11 +100,20 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
   const wordsById = new Map(scopedWords.map((w) => [w.id, w]));
 
   const sentencesByWord = new Map<string, Sentence[]>();
+  const matchedSentences: Array<{ sentence: Sentence; word: Word }> = [];
+  const seenSentenceIds = new Set<string>();
   for (const s of sentences) {
-    if (!wordsById.has(s.wordId)) continue;
-    const list = sentencesByWord.get(s.wordId) ?? [];
-    list.push(s);
-    sentencesByWord.set(s.wordId, list);
+    const linked = sentenceWordIds(s);
+    const matchingWordId = linked.find((wid) => wordsById.has(wid));
+    if (!matchingWordId) continue;
+    const primaryWord = wordsById.get(matchingWordId)!;
+    if (!seenSentenceIds.has(s.id)) {
+      seenSentenceIds.add(s.id);
+      matchedSentences.push({ sentence: s, word: primaryWord });
+      const list = sentencesByWord.get(primaryWord.id) ?? [];
+      list.push(s);
+      sentencesByWord.set(primaryWord.id, list);
+    }
   }
 
   const keepCard = (cardKey: CardKey): boolean => {
@@ -123,9 +132,7 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
     cards = shuffle ? shuffleArray(wordCards, rng) : wordCards;
   } else if (mode === 'sentences') {
     const sentCards: StudyCard[] = [];
-    for (const s of sentences) {
-      const w = wordsById.get(s.wordId);
-      if (!w) continue;
+    for (const { sentence: s, word: w } of matchedSentences) {
       const card: StudyCard = {
         cardKey: sentenceKey(s.id),
         kind: 'sentence',

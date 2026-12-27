@@ -4,7 +4,14 @@ import initSqlJs from 'sql.js';
 import type { Word } from '../model/types';
 import { generatePinyin, hasChinese, lookupWordOffline } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
-import { cleanAnkiText, type ImportPreview, type PreviewSentenceItem, type PreviewWordItem } from './csvImport';
+import {
+  assignSentenceLinks,
+  cleanAnkiText,
+  MAX_AUTO_SENTENCES_PER_WORD,
+  type ImportPreview,
+  type PreviewSentenceItem,
+  type PreviewWordItem,
+} from './csvImport';
 
 /**
  * IMPORTER PLIKÓW ANKI (.apkg)
@@ -205,16 +212,20 @@ export async function parseApkgBytes(
       }
     }
 
-    // Dopasuj każde zdanie do słowa (najpierw po jawnym powiązaniu `linkedWord`/`boldWord`,
-    // potem po najdłuższym znanym słowie występującym w zdaniu).
-    const allKnownWords = [...new Set([...existingSet, ...seenWords])].sort((a, b) => b.length - a.length);
+    // Dopasuj każde zdanie do jednego lub kilku słów z limitem 2 zdań na słowo!
+    const allKnownWords = [...new Set([...existingSet, ...seenWords])];
+    const links = assignSentenceLinks(
+      rawSentences.map((s) => ({ hanzi: s.hanzi, explicitParents: s.parentCandidates })),
+      allKnownWords,
+      undefined,
+      MAX_AUTO_SENTENCES_PER_WORD,
+    );
 
-    for (const s of rawSentences) {
-      let parentWordHanzi = s.parentCandidates.find((c) => allKnownWords.includes(c)) ?? '';
-      if (!parentWordHanzi) {
-        parentWordHanzi = allKnownWords.find((w) => s.hanzi.includes(w)) ?? s.parentCandidates[0] ?? '';
-      }
-      const missingParent = !parentWordHanzi || (!existingSet.has(parentWordHanzi) && !seenWords.has(parentWordHanzi));
+    for (let idx = 0; idx < rawSentences.length; idx++) {
+      const s = rawSentences[idx];
+      const linkedWords = links[idx] ?? [];
+      const parentWordHanzi = linkedWords[0] ?? s.parentCandidates[0] ?? '';
+      const missingParent = linkedWords.length === 0;
       const warnings: string[] = [];
       if (!s.pinyin) warnings.push('brak pinyinu');
       if (!s.translationPl) warnings.push('brak tłumaczenia');
@@ -223,6 +234,7 @@ export async function parseApkgBytes(
       sentences.push({
         rowNumber: s.rowNumber,
         parentWordHanzi,
+        parentWordHanzis: linkedWords,
         hanzi: s.hanzi,
         pinyin: s.pinyin,
         translationPl: s.translationPl,

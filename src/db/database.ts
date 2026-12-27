@@ -78,6 +78,27 @@ export class FiszkiDB extends Dexie {
           });
       });
 
+    this.version(3)
+      .stores({
+        libraries: 'id, name, createdAt',
+        words: 'id, hanzi, pinyin, libraryId, createdAt, hskLevel, *topics',
+        sentences: 'id, wordId, *wordIds, createdAt',
+        progress: 'cardKey, kind, lastReviewedAt',
+        reviews: '++id, cardKey, at, sessionId',
+        decks: 'id, name, createdAt',
+        deckItems: '[deckId+wordId], deckId, wordId',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table<Sentence, string>('sentences')
+          .toCollection()
+          .modify((s) => {
+            if (!Array.isArray(s.wordIds) || s.wordIds.length === 0) {
+              s.wordIds = [s.wordId];
+            }
+          });
+      });
+
     // Dla zupełnie nowej bazy: automatycznie wpisz domyślne biblioteki przy pierwszym otwarciu.
     this.on('populate', (tx) => {
       void tx.table<Library, string>('libraries').bulkPut(BUILTIN_LIBRARIES);

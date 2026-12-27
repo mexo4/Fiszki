@@ -312,7 +312,10 @@ export function ImportPage() {
                 {preview.sentences.slice(0, 15).map((s) => (
                   <li key={`s-${s.rowNumber}`} className="list-item">
                     <span className="grow">
-                      <span lang="zh-CN">{s.hanzi}</span> → <span className="muted">{s.parentWordHanzi || '?'}</span>
+                      <span lang="zh-CN">{s.hanzi}</span> →{' '}
+                      <span className="muted">
+                        {(s.parentWordHanzis && s.parentWordHanzis.length > 0 ? s.parentWordHanzis : [s.parentWordHanzi || '?']).join(', ')}
+                      </span>
                       <div className="muted">{s.pinyin} · {s.translationPl}</div>
                       {s.warnings.map((warn) => <span key={warn} className="badge warn ml">{warn}</span>)}
                     </span>

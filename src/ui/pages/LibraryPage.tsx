@@ -6,6 +6,7 @@ import { clearAllData } from '../../db/backup';
 import { createLibrary, deleteLibrary, listLibraries, moveWordsToLibrary, renameLibrary } from '../../db/libraries';
 import {
   applyHiddenCutoffRule,
+  autoLinkSentencesToWords,
   deleteSentence,
   deleteSentencesBulk,
   deleteWord,
@@ -18,7 +19,7 @@ import {
 } from '../../db/library';
 import { sentenceMatches, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
-import { PRIVATE_LIBRARY_ID, sentenceKey, wordKey, wordLibraryId, type CardKey, type Mastery, type Progress } from '../../model/types';
+import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type CardKey, type Mastery, type Progress } from '../../model/types';
 import { MissingBadges } from '../components/MissingBadges';
 import { SpeakButton } from '../components/SpeakButton';
 
@@ -79,7 +80,11 @@ export function LibraryPage() {
     const wordsById = new Map(data.words.map((w) => [w.id, w]));
     const pMap = new Map<CardKey, Progress>(data.progressList.map((p) => [p.cardKey, p]));
     const sentenceCount = new Map<string, number>();
-    for (const s of data.sentences) sentenceCount.set(s.wordId, (sentenceCount.get(s.wordId) ?? 0) + 1);
+    for (const s of data.sentences) {
+      for (const wid of sentenceWordIds(s)) {
+        sentenceCount.set(wid, (sentenceCount.get(wid) ?? 0) + 1);
+      }
+    }
     const topicSet = new Set<string>();
     for (const w of data.words) for (const t of w.topics) topicSet.add(t);
     const deckWordIds = new Map<string, Set<string>>();
@@ -136,17 +141,18 @@ export function LibraryPage() {
   });
 
   const filteredSentences = sentences.filter((s) => {
-    const w = wordsById.get(s.wordId);
-    if (libraryFilter !== 'all' && (!w || wordLibraryId(w) !== libraryFilter)) return false;
-    const isHidden = Boolean(w?.hidden);
-    if (visibility === 'active' && isHidden) return false;
-    if (visibility === 'hidden' && !isHidden) return false;
-    if (!sentenceMatches(s, query) && !(w && wordMatches(w, query))) return false;
-    if (allowedDeckWords && !allowedDeckWords.has(s.wordId)) return false;
+    const linkedWords = sentenceWordIds(s).map((wid) => wordsById.get(wid)).filter((w): w is NonNullable<typeof w> => Boolean(w));
+    const w = linkedWords[0];
+    if (libraryFilter !== 'all' && !linkedWords.some((lw) => wordLibraryId(lw) === libraryFilter)) return false;
+    const allHidden = linkedWords.length > 0 && linkedWords.every((lw) => Boolean(lw.hidden));
+    if (visibility === 'active' && allHidden) return false;
+    if (visibility === 'hidden' && !allHidden) return false;
+    if (!sentenceMatches(s, query) && !linkedWords.some((lw) => wordMatches(lw, query))) return false;
+    if (allowedDeckWords && !linkedWords.some((lw) => allowedDeckWords.has(lw.id))) return false;
     if (hskFilter === 'missing' && w?.hskLevel !== null) return false;
-    if (hskFilter !== 'all' && hskFilter !== 'missing' && w?.hskLevel !== Number(hskFilter)) return false;
+    if (hskFilter !== 'all' && hskFilter !== 'missing' && !linkedWords.some((lw) => lw.hskLevel === Number(hskFilter))) return false;
     if (topicFilter === 'missing' && (w?.topics.length ?? 0) > 0) return false;
-    if (topicFilter !== 'all' && topicFilter !== 'missing' && !w?.topics.includes(topicFilter)) return false;
+    if (topicFilter !== 'all' && topicFilter !== 'missing' && !linkedWords.some((lw) => lw.topics.includes(topicFilter))) return false;
     const p = pMap.get(sentenceKey(s.id));
     if (masteryFilter !== 'all' && masteryOf(p) !== masteryFilter) return false;
     if (onlyDifficult && !p?.difficult) return false;
@@ -296,6 +302,15 @@ export function LibraryPage() {
     setRuleStatus(`Usunięto bibliotekę „${name}”.`);
   }
 
+  async function handleAutoLinkSentences() {
+    const res = await autoLinkSentencesToWords(db, 2);
+    setRuleStatus(
+      res.linkedPairs > 0
+        ? `Połączono ${res.linkedPairs} nowych powiązań w ${res.updatedSentences} zdaniach (limit: 2 zdania na słowo).`
+        : 'Wszystkie pasujące zdania są już połączone (limit: 2 zdania na słowo).',
+    );
+  }
+
   return (
     <section>
       <div className="section-head">
@@ -308,6 +323,16 @@ export function LibraryPage() {
           >
             Biblioteki ({libraries.length})
           </button>
+          {sentences.length > 0 && (
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => void handleAutoLinkSentences()}
+              title="Automatycznie dopina zdania do pasujących słów (maks. 2 zdania na słowo)"
+            >
+              Połącz zdania (max 2)
+            </button>
+          )}
           {words.length > 0 && (
             <>
               <button
@@ -626,10 +651,13 @@ export function LibraryPage() {
       ) : (
         <ul className="list">
           {filteredSentences.slice(0, limit).map((s) => {
-            const w = wordsById.get(s.wordId);
+            const linkedWords = sentenceWordIds(s)
+              .map((wid) => wordsById.get(wid))
+              .filter((w): w is NonNullable<typeof w> => Boolean(w));
+            const primary = linkedWords[0];
             const p = pMap.get(sentenceKey(s.id));
             return (
-              <li key={s.id} className={`list-row ${w?.hidden ? 'is-hidden-row' : ''}`}>
+              <li key={s.id} className={`list-row ${primary?.hidden ? 'is-hidden-row' : ''}`}>
                 {selectMode && (
                   <input
                     type="checkbox"
@@ -639,15 +667,17 @@ export function LibraryPage() {
                     onChange={() => toggleSelect(s.id)}
                   />
                 )}
-                <Link to={`/slowo/${s.wordId}`} className="list-item grow">
+                <Link to={`/slowo/${primary?.id ?? s.wordId}`} className="list-item grow">
                   <span className="grow">
                     <span className="hanzi-line" lang="zh-CN">{s.hanzi}</span>
                     <span className="small"> {s.translationPl}</span>
-                    {w?.hidden && <span className="badge warn ml">słowo ukryte</span>}
+                    {primary?.hidden && <span className="badge warn ml">słowo ukryte</span>}
                     {p?.difficult && <span className="badge warn ml">trudne</span>}
                     <MissingBadges fields={missingSentenceFields(s)} />
                   </span>
-                  <span className="small muted" title="Słowo, do którego należy zdanie">→ {w?.hanzi ?? '?'}</span>
+                  <span className="small muted" title="Słowa powiązane ze zdaniem">
+                    → {linkedWords.length > 0 ? linkedWords.map((lw) => lw.hanzi).join(', ') : '?'}
+                  </span>
                 </Link>
                 <SpeakButton text={s.hanzi} label="" className="icon-btn sm" title={`Odtwórz wymowę zdania: ${s.hanzi}`} />
                 <button

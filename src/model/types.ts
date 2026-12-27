@@ -42,18 +42,27 @@ export function wordLibraryId(word: Pick<Word, 'libraryId'>): string {
 }
 
 /**
- * Zdanie – osobna fiszka powiązana z JEDNYM słowem przez `wordId`.
- * Nie kopiujemy tu danych słowa: gdy potrzebujemy słowa, odczytujemy je po `wordId`.
+ * Zdanie – osobna fiszka powiązana z jednym lub wieloma słowami (`wordId` + `wordIds`).
+ * Nie kopiujemy tu danych słowa: gdy potrzebujemy słów, odczytujemy je po ich identyfikatorach.
  */
 export interface Sentence {
   id: string;
-  wordId: string; // relacja: do którego słowa należy zdanie
+  wordId: string; // główne słowo, do którego przypisane jest zdanie
+  wordIds?: string[]; // wszystkie powiązane słowa (zawsze zawiera `wordId`)
   hanzi: string;
   pinyin: string; // może być pusty – do uzupełnienia później
   translationPl: string; // może być pusty – do uzupełnienia później
   notes: string;
   createdAt: number;
   updatedAt: number;
+}
+
+/** Zwraca unikalną listę wszystkich ID słów powiązanych ze zdaniem. */
+export function sentenceWordIds(sentence: Pick<Sentence, 'wordId' | 'wordIds'>): string[] {
+  const raw = sentence.wordIds && sentence.wordIds.length > 0 ? sentence.wordIds : [sentence.wordId];
+  const unique = [...new Set(raw.filter(Boolean))];
+  if (sentence.wordId && !unique.includes(sentence.wordId)) unique.unshift(sentence.wordId);
+  return unique;
 }
 
 /**

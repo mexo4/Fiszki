@@ -66,4 +66,36 @@ describe('import CSV/TSV', () => {
     expect(preview.words[0].meaningPl).toBe('I; we');
     expect(preview.sentences[0].hanzi).toBe('我是老师。');
   });
+
+  it('wklejenie kart Anki pomija Listen./odwrotne i łączy zdanie z wieloma słowami z limitem 2 na słowo', async () => {
+    const raw = [
+      '#separator:tab',
+      '#html:true',
+      'Listen.[sound:a.mp3]\t我 ♦ I',
+      '♦ I ♦ we\t我 [sound:a.mp3]',
+      '我\t♦ I ♦ we [sound:a.mp3]',
+      '是\t♦ to be',
+      '老师\t♦ teacher',
+      'trad: 我是老師。 hans: 我是老师。\tWǒ shì lǎoshī. I\'m a teacher. 我 -- ♦ I [sound:b.mp3]',
+      '我是学生。\tWǒ shì xuésheng. I\'m a student.',
+      '我爱老师。\tWǒ ài lǎoshī. I love teachers.',
+    ].join('\n');
+
+    const table = parseDelimitedText(raw);
+    const mapping = guessMapping(table);
+    const preview = buildImportPreview(table, mapping, []);
+
+    expect(preview.words.map((w) => w.hanzi)).toEqual(['我', '是', '老师']);
+    expect(preview.sentences).toHaveLength(3);
+    // Zdanie „我是老师。” łączy się ze wszystkimi 3 słowami (我 jako jawny rodzic, potem dłuższe 老师, potem 是)!
+    expect(preview.sentences[0].parentWordHanzis).toEqual(['我', '老师', '是']);
+    // Limit 2 zdań na słowo: „我” ma zdanie 1 i zdanie 2, więc zdanie 3 nie przekracza limitu dla „我” (łączy się tylko z „老师”).
+    expect(preview.sentences[1].parentWordHanzis).toContain('我');
+    expect(preview.sentences[2].parentWordHanzis).not.toContain('我');
+    expect(preview.sentences[2].parentWordHanzis).toEqual(['老师']);
+
+    const res = await executeImport(db, preview, { skipDuplicates: true });
+    expect(res.addedWords).toBe(3);
+    expect(res.addedSentences).toBe(3);
+  });
 });

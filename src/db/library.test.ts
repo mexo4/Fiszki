@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FiszkiDB } from './database';
 import {
-  addSentence, addWord, applyHiddenCutoffRule, deleteSentence, deleteWord, findPotentialDuplicates,
-  getWordWithSentences, missingSentenceFields, missingWordFields, setWordsHidden, unhideNextWords,
-  updateSentence, ValidationError,
+  addSentence, addWord, applyHiddenCutoffRule, autoLinkSentencesToWords, deleteSentence, deleteWord,
+  findPotentialDuplicates, getWordWithSentences, missingSentenceFields, missingWordFields,
+  sentencesOfWord, setWordsHidden, unhideNextWords, updateSentence, ValidationError,
 } from './library';
 import { addWordsToDeck, createDeck, decksOfWord, deleteDeck, removeWordFromDeck, wordIdsInDeck } from './decks';
 import { getProgress, recordAnswer, setDifficult } from './progress';
@@ -251,5 +251,23 @@ describe('ukrywanie słów – ogólna reguła', () => {
     await setWordsHidden(db, [w1.id, w4.id], false);
     expect((await db.words.get(w1.id))?.hidden).toBe(false);
     expect((await db.words.get(w4.id))?.hidden).toBe(false);
+  });
+});
+
+describe('wielokrotne powiązania zdań i limit 2 na słowo', () => {
+  it('autoLinkSentencesToWords łączy zdania z kilkoma słowami, pilnując limitu 2 zdań na słowo', async () => {
+    const w1 = await addWord(db, { hanzi: '我' });
+    const w2 = await addWord(db, { hanzi: '是' });
+    const s1 = await addSentence(db, w1.id, { hanzi: '我是学生。' });
+    await addSentence(db, w1.id, { hanzi: '我是老师。' });
+    await addSentence(db, w1.id, { hanzi: '我是医生。' });
+
+    await autoLinkSentencesToWords(db, 2);
+    // w2 („是”) miało 0 zdań → dostało dokładnie 2 zdania (nie 3!), bo limit to 2!
+    expect(await sentencesOfWord(db, w2.id)).toHaveLength(2);
+    // Usunięcie w1 nie usuwa zdania s1, bo s1 jest nadal powiązane z w2!
+    await deleteWord(db, w1.id);
+    expect(await db.sentences.get(s1.id)).toBeDefined();
+    expect((await db.sentences.get(s1.id))?.wordId).toBe(w2.id);
   });
 });
