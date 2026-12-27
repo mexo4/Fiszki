@@ -10,13 +10,14 @@ interface Props {
   submitLabel: string;
   onSubmit: (data: SentenceInput) => Promise<void>;
   onCancel?: () => void;
+  cancelLabel?: string;
 }
 
 /**
  * Formularz zdania – ciche automatyczne uzupełnianie pinyinu (offline)
  * i tłumaczenia na polski (online) po wpisaniu chińskiego zdania.
  */
-export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props) {
+export function SentenceForm({ initial, submitLabel, onSubmit, onCancel, cancelLabel = 'Anuluj' }: Props) {
   const isNew = !initial;
   const [hanzi, setHanzi] = useState(initial?.hanzi ?? '');
   const [pinyin, setPinyin] = useState(initial?.pinyin ?? '');
@@ -132,7 +133,7 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
         {hasChinese(hanzi) && (
           <button className="btn" type="button" onClick={() => void handleAutoFillClick()}>Uzupełnij ponownie</button>
         )}
-        {onCancel && <button className="btn" type="button" onClick={onCancel}>Anuluj</button>}
+        {onCancel && <button className="btn" type="button" onClick={onCancel}>{cancelLabel}</button>}
       </div>
     </form>
   );

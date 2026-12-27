@@ -182,7 +182,12 @@ export function WordDetailPage() {
       </ul>
 
       <h3>Dodaj zdanie do {word.hanzi}</h3>
-      <SentenceForm submitLabel="Dodaj zdanie" onSubmit={async (d) => { await addSentence(db, word.id, d); }} />
+      <SentenceForm
+        submitLabel="Dodaj zdanie"
+        onSubmit={async (d) => { await addSentence(db, word.id, d); }}
+        onCancel={() => navigate('/biblioteka')}
+        cancelLabel="Pomiń"
+      />
     </section>
   );
 }
