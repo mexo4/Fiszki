@@ -1,5 +1,4 @@
-import type { CardKey, CardKind, Progress, Sentence, Word } from '../model/types';
-import { sentenceKey, wordKey } from '../model/types';
+import { sentenceKey, wordKey, wordLibraryId, type CardKey, type CardKind, type Progress, type Sentence, type Word } from '../model/types';
 import { masteryOf } from '../model/mastery';
 
 /**
@@ -40,6 +39,7 @@ export interface BuildSessionOptions {
   limit?: number | null; // null/undefined = bez limitu
   onlyNotMastered?: boolean;
   includeHidden?: boolean; // domyślnie false: ukryte słowa (i ich zdania) są pomijane
+  libraryIds?: string[]; // opcjonalny filtr bibliotek; pusty/undefined = wszystkie biblioteki
   rng?: () => number; // wstrzykiwalny generator do deterministycznych testów
 }
 
@@ -86,10 +86,16 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
     limit = null,
     onlyNotMastered = false,
     includeHidden = false,
+    libraryIds,
     rng = Math.random,
   } = options;
 
-  const baseWords = includeHidden ? words : words.filter((w) => !w.hidden);
+  const allowedLibs = libraryIds && libraryIds.length > 0 ? new Set(libraryIds) : null;
+  const baseWords = words.filter((w) => {
+    if (!includeHidden && w.hidden) return false;
+    if (allowedLibs && !allowedLibs.has(wordLibraryId(w))) return false;
+    return true;
+  });
   const scopedWords = filterWordsByScope(baseWords, scope);
   const wordsById = new Map(scopedWords.map((w) => [w.id, w]));
 

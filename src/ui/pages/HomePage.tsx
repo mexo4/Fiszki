@@ -2,7 +2,10 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
+import { listLibraries } from '../../db/libraries';
 import { loadSampleData } from '../../db/seed';
+import { clearActiveSession, loadActiveSession } from '../../session/activeSession';
+import { wordLibraryId } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
 
 function pluralDecks(n: number): string {
@@ -14,23 +17,26 @@ function pluralDecks(n: number): string {
 }
 
 /**
- * Strona główna w stylu aplikacji ze zrzutu ekranu:
- *  - u góry interaktywny podgląd fiszki (karuzela z kropkami i przyciskiem pełnego ekranu),
- *  - tytuł i liczba słów/zdań,
- *  - stos ciemnych, zaokrąglonych kart-przycisków z kolorowymi ikonami.
+ * Strona główna:
+ *  - przycisk wznowienia ostatniej sesji (jeśli przerwana po wyjściu),
+ *  - podgląd fiszki w karuzeli 3D,
+ *  - szybki wybór biblioteki (Wszystkie / Prywatna / Anki / własne) przed startem nauki.
  */
 export function HomePage() {
   const data = useLiveQuery(async () => {
-    const [words, sentences, decks] = await Promise.all([
+    const [libraries, words, sentences, decks] = await Promise.all([
+      listLibraries(db),
       db.words.orderBy('createdAt').toArray(),
       db.sentences.count(),
       db.decks.count(),
     ]);
-    return { words, sentences, decks };
+    return { libraries, words, sentences, decks };
   });
+  const [selectedLibId, setSelectedLibId] = useState<'all' | string>('all');
   const [previewIdx, setPreviewIdx] = useState(0);
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const [message, setMessage] = useState('');
+  const [savedSession, setSavedSession] = useState(() => loadActiveSession());
 
   async function handleLoadSample() {
     try {
@@ -43,11 +49,17 @@ export function HomePage() {
 
   if (!data) return <p className="muted">Ładowanie…</p>;
 
-  const activeWords = data.words.filter((w) => !w.hidden);
-  const hiddenCount = data.words.length - activeWords.length;
-  const previewList = (activeWords.length > 0 ? activeWords : data.words).slice(0, 10);
+  const scopedByLib = selectedLibId === 'all'
+    ? data.words
+    : data.words.filter((w) => wordLibraryId(w) === selectedLibId);
+  const activeWords = scopedByLib.filter((w) => !w.hidden);
+  const hiddenCount = scopedByLib.length - activeWords.length;
+  const previewList = (activeWords.length > 0 ? activeWords : scopedByLib).slice(0, 10);
   const safeIdx = previewList.length ? previewIdx % previewList.length : 0;
   const previewWord = previewList[safeIdx];
+
+  const studyStartUrl = selectedLibId === 'all' ? '/nauka?start=both' : `/nauka?start=both&bib=${selectedLibId}`;
+  const studyConfigUrl = selectedLibId === 'all' ? '/nauka' : `/nauka?bib=${selectedLibId}`;
 
   function movePreview(delta: number) {
     if (previewList.length === 0) return;
@@ -57,6 +69,30 @@ export function HomePage() {
 
   return (
     <section className="home-wrap">
+      {savedSession && (
+        <div className="card resume-card">
+          <div className="deck-row">
+            <div className="grow">
+              <strong>Niedokończona sesja</strong>
+              <div className="small muted">
+                Karta {savedSession.index + 1} / {savedSession.queueKeys.length} · Runda {savedSession.round} · Umiem: {savedSession.masteredKeys.length}
+              </div>
+            </div>
+            <div className="actions tight">
+              <Link className="btn primary small" to="/nauka?wznow=1">Wznów</Link>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => { clearActiveSession(); setSavedSession(null); }}
+                title="Odrzuć zapisaną sesję"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {previewWord ? (
         <div className="preview-section">
           <div
@@ -73,7 +109,7 @@ export function HomePage() {
                 <div className="preview-card-top">
                   <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
                   <Link
-                    to="/nauka?start=both"
+                    to={studyStartUrl}
                     className="icon-btn"
                     title="Ucz się na pełnym ekranie"
                     aria-label="Ucz się na pełnym ekranie"
@@ -96,7 +132,7 @@ export function HomePage() {
                 <div className="preview-card-top">
                   <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
                   <Link
-                    to="/nauka?start=both"
+                    to={studyStartUrl}
                     className="icon-btn"
                     title="Ucz się na pełnym ekranie"
                     aria-label="Ucz się na pełnym ekranie"
@@ -134,10 +170,16 @@ export function HomePage() {
       ) : (
         <div className="preview-card empty-preview">
           <div className="preview-hanzi" lang="zh-CN">学</div>
-          <p className="muted small">Dodaj pierwsze słowo lub wczytaj przykłady, aby rozpocząć naukę.</p>
+          <p className="muted small">
+            {data.words.length === 0
+              ? 'Dodaj pierwsze słowo lub wczytaj przykłady, aby rozpocząć naukę.'
+              : 'W wybranej bibliotece nie ma jeszcze słów.'}
+          </p>
           <div className="actions">
             <Link className="btn primary" to="/slowo/nowe">+ Dodaj słowo</Link>
-            <button className="btn" type="button" onClick={() => void handleLoadSample()}>Przykładowe dane</button>
+            {data.words.length === 0 && (
+              <button className="btn" type="button" onClick={() => void handleLoadSample()}>Przykładowe dane</button>
+            )}
           </div>
         </div>
       )}
@@ -151,8 +193,32 @@ export function HomePage() {
         </p>
       </div>
 
+      {/* Szybki przełącznik bibliotek */}
+      <div className="lib-pills" role="group" aria-label="Wybierz bibliotekę">
+        <button
+          type="button"
+          className={`chip-btn ${selectedLibId === 'all' ? 'active' : ''}`}
+          onClick={() => { setSelectedLibId('all'); setPreviewIdx(0); setPreviewFlipped(false); }}
+        >
+          Wszystkie ({data.words.length})
+        </button>
+        {data.libraries.map((lib) => {
+          const cnt = data.words.filter((w) => wordLibraryId(w) === lib.id).length;
+          return (
+            <button
+              key={lib.id}
+              type="button"
+              className={`chip-btn ${selectedLibId === lib.id ? 'active' : ''}`}
+              onClick={() => { setSelectedLibId(lib.id); setPreviewIdx(0); setPreviewFlipped(false); }}
+            >
+              {lib.name} ({cnt})
+            </button>
+          );
+        })}
+      </div>
+
       <div className="mode-list">
-        <Link className="mode-card" to="/nauka?start=both">
+        <Link className="mode-card" to={studyStartUrl}>
           <span className="mode-icon ic-blue" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
               <rect x="3" y="6" width="13" height="11" rx="2" fill="#4255ff" />
@@ -163,7 +229,7 @@ export function HomePage() {
           <span className="mode-sub">słowa i zdania</span>
         </Link>
 
-        <Link className="mode-card" to="/nauka">
+        <Link className="mode-card" to={studyConfigUrl}>
           <span className="mode-icon ic-cyan" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#63d2ff" strokeWidth="2.2" strokeLinecap="round">
               <circle cx="12" cy="12" r="7" strokeDasharray="3 3.5" />
@@ -171,7 +237,7 @@ export function HomePage() {
             </svg>
           </span>
           <span className="mode-label">Ucz się</span>
-          <span className="mode-sub">wybierz tryb i zakres</span>
+          <span className="mode-sub">wybierz biblioteki i tryb</span>
         </Link>
 
         <Link className="mode-card" to="/biblioteka">
@@ -182,7 +248,7 @@ export function HomePage() {
             </svg>
           </span>
           <span className="mode-label">Biblioteka</span>
-          <span className="mode-sub">szukaj i filtruj</span>
+          <span className="mode-sub">szukaj, ukrywaj, edytuj</span>
         </Link>
 
         <Link className="mode-card" to="/zestawy">
@@ -213,8 +279,8 @@ export function HomePage() {
               <path d="M5 18h14" />
             </svg>
           </span>
-          <span className="mode-label">Import CSV / TSV</span>
-          <span className="mode-sub">z Anki lub arkusza</span>
+          <span className="mode-label">Import .apkg / CSV</span>
+          <span className="mode-sub">do biblioteki Anki lub własnej</span>
         </Link>
 
         <Link className="mode-card" to="/statystyki">
@@ -237,7 +303,7 @@ export function HomePage() {
             </svg>
           </span>
           <span className="mode-label">Ustawienia</span>
-          <span className="mode-sub">głos TTS i kopia</span>
+          <span className="mode-sub">synchronizacja i TTS</span>
         </Link>
       </div>
     </section>

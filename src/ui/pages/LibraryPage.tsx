@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { clearAllData } from '../../db/backup';
+import { createLibrary, deleteLibrary, listLibraries, moveWordsToLibrary, renameLibrary } from '../../db/libraries';
 import {
   applyHiddenCutoffRule,
   deleteSentence,
@@ -17,7 +18,7 @@ import {
 } from '../../db/library';
 import { sentenceMatches, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
-import { sentenceKey, wordKey, type CardKey, type Mastery, type Progress } from '../../model/types';
+import { PRIVATE_LIBRARY_ID, sentenceKey, wordKey, wordLibraryId, type CardKey, type Mastery, type Progress } from '../../model/types';
 import { MissingBadges } from '../components/MissingBadges';
 import { SpeakButton } from '../components/SpeakButton';
 
@@ -26,12 +27,13 @@ type VisibilityFilter = 'active' | 'all' | 'hidden';
 const PAGE = 100;
 
 /**
- * Biblioteka: wyszukiwanie, filtry, wymowa, szybkie usuwanie oraz ogólne reguły ukrywania słów
- * (pojedynczo, zbiorczo, albo wszystko po/przed wskazanym słowem granicznym, np. po 国).
+ * Biblioteka: wyszukiwanie, filtry, wiele bibliotek (Prywatna, Anki, własne),
+ * przenoszenie słów między bibliotekami, szybkie usuwanie oraz reguły ukrywania.
  */
 export function LibraryPage() {
   const [tab, setTab] = useState<Tab>('words');
   const [query, setQuery] = useState('');
+  const [libraryFilter, setLibraryFilter] = useState('all');
   const [hskFilter, setHskFilter] = useState('all');
   const [topicFilter, setTopicFilter] = useState('all');
   const [deckFilter, setDeckFilter] = useState('all');
@@ -41,9 +43,16 @@ export function LibraryPage() {
   const [onlyDifficult, setOnlyDifficult] = useState(false);
   const [limit, setLimit] = useState(PAGE);
 
-  // Szybkie usuwanie / ukrywanie zbiorcze
+  // Zaznaczanie zbiorcze (usuwanie, ukrywanie, przenoszenie do biblioteki)
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [moveTargetLibId, setMoveTargetLibId] = useState('');
+
+  // Panel zarządzania bibliotekami
+  const [showLibrariesPanel, setShowLibrariesPanel] = useState(false);
+  const [newLibName, setNewLibName] = useState('');
+  const [editingLibId, setEditingLibId] = useState<string | null>(null);
+  const [editingLibName, setEditingLibName] = useState('');
 
   // Panel ogólnych reguł ukrywania
   const [showHideRules, setShowHideRules] = useState(false);
@@ -53,18 +62,20 @@ export function LibraryPage() {
   const [ruleStatus, setRuleStatus] = useState('');
 
   const data = useLiveQuery(async () => {
-    const [words, sentences, progressList, decks, deckItems] = await Promise.all([
+    const [libraries, words, sentences, progressList, decks, deckItems] = await Promise.all([
+      listLibraries(db),
       db.words.orderBy('createdAt').toArray(),
       db.sentences.orderBy('createdAt').toArray(),
       db.progress.toArray(),
       db.decks.orderBy('name').toArray(),
       db.deckItems.toArray(),
     ]);
-    return { words, sentences, progressList, decks, deckItems };
+    return { libraries, words, sentences, progressList, decks, deckItems };
   });
 
   const derived = useMemo(() => {
     if (!data) return null;
+    const libsById = new Map(data.libraries.map((l) => [l.id, l]));
     const wordsById = new Map(data.words.map((w) => [w.id, w]));
     const pMap = new Map<CardKey, Progress>(data.progressList.map((p) => [p.cardKey, p]));
     const sentenceCount = new Map<string, number>();
@@ -77,25 +88,37 @@ export function LibraryPage() {
       set.add(di.wordId);
       deckWordIds.set(di.deckId, set);
     }
-    const hiddenCount = data.words.filter((w) => w.hidden).length;
+    const libWordCounts = new Map<string, number>();
+    for (const w of data.words) {
+      const lid = wordLibraryId(w);
+      libWordCounts.set(lid, (libWordCounts.get(lid) ?? 0) + 1);
+    }
+    const hiddenCount = data.words.filter(
+      (w) => w.hidden && (libraryFilter === 'all' || wordLibraryId(w) === libraryFilter),
+    ).length;
     return {
+      libsById,
       wordsById,
       pMap,
       sentenceCount,
       topics: [...topicSet].sort((a, b) => a.localeCompare(b, 'pl')),
       deckWordIds,
+      libWordCounts,
       hiddenCount,
     };
-  }, [data]);
+  }, [data, libraryFilter]);
 
   if (!data || !derived) return <p className="muted">Ładowanie…</p>;
 
-  const { words, sentences, decks } = data;
-  const { wordsById, pMap, sentenceCount, topics, deckWordIds, hiddenCount } = derived;
+  const { libraries, words, sentences, decks } = data;
+  const { libsById, wordsById, pMap, sentenceCount, topics, deckWordIds, libWordCounts, hiddenCount } = derived;
   const allowedDeckWords = deckFilter !== 'all' ? deckWordIds.get(deckFilter) ?? new Set<string>() : null;
-  const effectiveCutoffId = cutoffWordId && wordsById.has(cutoffWordId) ? cutoffWordId : (words[0]?.id ?? '');
+  const wordsInScope = libraryFilter === 'all' ? words : words.filter((w) => wordLibraryId(w) === libraryFilter);
+  const effectiveCutoffId = cutoffWordId && wordsInScope.some((w) => w.id === cutoffWordId) ? cutoffWordId : (wordsInScope[0]?.id ?? '');
+  const effectiveMoveLib = moveTargetLibId && libsById.has(moveTargetLibId) ? moveTargetLibId : (libraries[0]?.id ?? PRIVATE_LIBRARY_ID);
 
   const filteredWords = words.filter((w) => {
+    if (libraryFilter !== 'all' && wordLibraryId(w) !== libraryFilter) return false;
     const isHidden = Boolean(w.hidden);
     if (visibility === 'active' && isHidden) return false;
     if (visibility === 'hidden' && !isHidden) return false;
@@ -114,6 +137,7 @@ export function LibraryPage() {
 
   const filteredSentences = sentences.filter((s) => {
     const w = wordsById.get(s.wordId);
+    if (libraryFilter !== 'all' && (!w || wordLibraryId(w) !== libraryFilter)) return false;
     const isHidden = Boolean(w?.hidden);
     if (visibility === 'active' && isHidden) return false;
     if (visibility === 'hidden' && !isHidden) return false;
@@ -132,7 +156,7 @@ export function LibraryPage() {
 
   const total = tab === 'words' ? filteredWords.length : filteredSentences.length;
   const visibleIds = tab === 'words' ? filteredWords.map((w) => w.id) : filteredSentences.map((s) => s.id);
-  const hasFilters = hskFilter !== 'all' || topicFilter !== 'all' || deckFilter !== 'all' || masteryFilter !== 'all' || visibility !== 'active' || onlyMissing || onlyDifficult;
+  const hasFilters = libraryFilter !== 'all' || hskFilter !== 'all' || topicFilter !== 'all' || deckFilter !== 'all' || masteryFilter !== 'all' || visibility !== 'active' || onlyMissing || onlyDifficult;
 
   function switchTab(next: Tab) {
     setTab(next);
@@ -140,7 +164,7 @@ export function LibraryPage() {
   }
 
   function resetFilters() {
-    setQuery(''); setHskFilter('all'); setTopicFilter('all'); setDeckFilter('all');
+    setQuery(''); setLibraryFilter('all'); setHskFilter('all'); setTopicFilter('all'); setDeckFilter('all');
     setMasteryFilter('all'); setVisibility('active'); setOnlyMissing(false); setOnlyDifficult(false); setLimit(PAGE);
   }
 
@@ -195,6 +219,16 @@ export function LibraryPage() {
     setSelectMode(false);
   }
 
+  async function handleMoveSelected() {
+    const ids = [...selectedIds];
+    if (ids.length === 0 || !effectiveMoveLib) return;
+    const moved = await moveWordsToLibrary(db, ids, effectiveMoveLib);
+    const libName = libsById.get(effectiveMoveLib)?.name ?? '';
+    setRuleStatus(`Przeniesiono ${moved} słów do biblioteki „${libName}”.`);
+    setSelectedIds(new Set());
+    setSelectMode(false);
+  }
+
   async function handleDeleteAllLibrary() {
     if (words.length === 0 && sentences.length === 0) return;
     if (!window.confirm(`Usunąć WSZYSTKIE fiszki z biblioteki (${words.length} słów i ${sentences.length} zdań)? Tego nie da się cofnąć.`)) return;
@@ -206,25 +240,60 @@ export function LibraryPage() {
   async function handleApplyCutoffRule() {
     if (!effectiveCutoffId) return;
     const cutoffWord = wordsById.get(effectiveCutoffId);
-    const res = await applyHiddenCutoffRule(db, effectiveCutoffId, cutoffDirection, resetOpposite);
+    const scopeLib = libraryFilter !== 'all' ? libraryFilter : undefined;
+    const res = await applyHiddenCutoffRule(db, effectiveCutoffId, cutoffDirection, resetOpposite, scopeLib);
     const dirLabel = cutoffDirection === 'after' ? 'po słowie' : 'przed słowem';
     setRuleStatus(`Reguła zastosowana (${dirLabel} „${cutoffWord?.hanzi ?? '?'}”): widocznych ${res.visibleTotal}, ukrytych ${res.hiddenTotal}.`);
   }
 
   async function handleHideAfterWord(wordId: string, hanzi: string) {
-    const res = await applyHiddenCutoffRule(db, wordId, 'after', true);
+    const scopeLib = libraryFilter !== 'all' ? libraryFilter : undefined;
+    const res = await applyHiddenCutoffRule(db, wordId, 'after', true, scopeLib);
     setRuleStatus(`Ukryto słowa po „${hanzi}”: widocznych ${res.visibleTotal}, ukrytych ${res.hiddenTotal}.`);
   }
 
   async function handleUnhideNext(n: number) {
-    const count = await unhideNextWords(db, n);
+    const scopeLib = libraryFilter !== 'all' ? libraryFilter : undefined;
+    const count = await unhideNextWords(db, n, scopeLib);
     setRuleStatus(count > 0 ? `Odkryto kolejne ${count} słów.` : 'Brak ukrytych słów.');
   }
 
   async function handleUnhideAll() {
-    const hiddenIds = words.filter((w) => w.hidden).map((w) => w.id);
+    const hiddenIds = wordsInScope.filter((w) => w.hidden).map((w) => w.id);
     const count = await setWordsHidden(db, hiddenIds, false);
     setRuleStatus(`Odkryto wszystkie ukryte słowa (${count}).`);
+  }
+
+  async function handleCreateLibrary(e: FormEvent) {
+    e.preventDefault();
+    try {
+      const created = await createLibrary(db, newLibName);
+      setNewLibName('');
+      setLibraryFilter(created.id);
+      setRuleStatus(`Utworzono bibliotekę „${created.name}”.`);
+    } catch (err) {
+      setRuleStatus((err as Error).message);
+    }
+  }
+
+  async function handleSaveLibRename(id: string) {
+    try {
+      await renameLibrary(db, id, editingLibName);
+      setEditingLibId(null);
+    } catch (err) {
+      setRuleStatus((err as Error).message);
+    }
+  }
+
+  async function handleDeleteCustomLib(id: string, name: string) {
+    const cnt = libWordCounts.get(id) ?? 0;
+    const msg = cnt > 0
+      ? `Usunąć bibliotekę „${name}”? Jej ${cnt} słów zostanie przeniesionych do biblioteki „Prywatna”.`
+      : `Usunąć pustą bibliotekę „${name}”?`;
+    if (!window.confirm(msg)) return;
+    await deleteLibrary(db, id, PRIVATE_LIBRARY_ID);
+    if (libraryFilter === id) setLibraryFilter('all');
+    setRuleStatus(`Usunięto bibliotekę „${name}”.`);
   }
 
   return (
@@ -232,6 +301,13 @@ export function LibraryPage() {
       <div className="section-head">
         <h1>Biblioteka</h1>
         <div className="actions tight">
+          <button
+            type="button"
+            className={`btn small ${showLibrariesPanel ? 'primary' : ''}`}
+            onClick={() => setShowLibrariesPanel((v) => !v)}
+          >
+            Biblioteki ({libraries.length})
+          </button>
           {words.length > 0 && (
             <>
               <button
@@ -262,12 +338,87 @@ export function LibraryPage() {
         </div>
       </div>
 
-      {showHideRules && words.length > 0 && (
+      {/* Pigułki szybkiego przełączania bibliotek */}
+      <div className="lib-pills" role="group" aria-label="Filtr bibliotek">
+        <button
+          type="button"
+          className={`chip-btn ${libraryFilter === 'all' ? 'active' : ''}`}
+          onClick={() => { setLibraryFilter('all'); setLimit(PAGE); }}
+        >
+          Wszystkie ({words.length})
+        </button>
+        {libraries.map((lib) => (
+          <button
+            key={lib.id}
+            type="button"
+            className={`chip-btn ${libraryFilter === lib.id ? 'active' : ''}`}
+            onClick={() => { setLibraryFilter(lib.id); setLimit(PAGE); }}
+          >
+            {lib.name} ({libWordCounts.get(lib.id) ?? 0})
+          </button>
+        ))}
+      </div>
+
+      {showLibrariesPanel && (
         <div className="card form rule-panel">
-          <h3>Reguły ukrywania słów</h3>
+          <h3>Zarządzaj bibliotekami</h3>
+          <form className="form-row" onSubmit={handleCreateLibrary}>
+            <input
+              className="grow"
+              placeholder="Nowa biblioteka, np. HSK 2 / Podręcznik"
+              value={newLibName}
+              onChange={(e) => setNewLibName(e.target.value)}
+              required
+            />
+            <button className="btn primary small" type="submit">Dodaj bibliotekę</button>
+          </form>
+          <ul className="list small">
+            {libraries.map((lib) => (
+              <li key={lib.id} className="list-row">
+                {editingLibId === lib.id ? (
+                  <div className="form-row grow">
+                    <input className="grow" value={editingLibName} onChange={(e) => setEditingLibName(e.target.value)} />
+                    <button type="button" className="btn primary small" onClick={() => void handleSaveLibRename(lib.id)}>Zapisz</button>
+                    <button type="button" className="btn small" onClick={() => setEditingLibId(null)}>Anuluj</button>
+                  </div>
+                ) : (
+                  <>
+                    <span className="grow">
+                      <strong>{lib.name}</strong>{' '}
+                      <span className="muted">({libWordCounts.get(lib.id) ?? 0} słów)</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => { setEditingLibId(lib.id); setEditingLibName(lib.name); }}
+                    >
+                      Zmień nazwę
+                    </button>
+                    {!lib.isBuiltin && (
+                      <button
+                        type="button"
+                        className="btn small danger"
+                        onClick={() => void handleDeleteCustomLib(lib.id, lib.name)}
+                      >
+                        Usuń
+                      </button>
+                    )}
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {showHideRules && wordsInScope.length > 0 && (
+        <div className="card form rule-panel">
+          <h3>
+            Reguły ukrywania słów
+            {libraryFilter !== 'all' ? ` (${libsById.get(libraryFilter)?.name ?? ''})` : ''}
+          </h3>
           <p className="small muted">
             Ukryte słowa zostają w bibliotece, ale nie pojawiają się w nauce ani w domyślnym widoku.
-            Możesz ustawić granicę na dowolnym słowie albo ukrywać pojedynczo.
           </p>
           <div className="form-row">
             <label className="grow">Działanie
@@ -278,7 +429,7 @@ export function LibraryPage() {
             </label>
             <label className="grow">Słowo graniczne
               <select value={effectiveCutoffId} onChange={(e) => setCutoffWordId(e.target.value)}>
-                {words.map((w, idx) => (
+                {wordsInScope.map((w, idx) => (
                   <option key={w.id} value={w.id}>
                     {idx + 1}. {w.hanzi} — {w.pinyin || '—'} ({w.meaningPl || 'bez znaczenia'})
                   </option>
@@ -305,17 +456,16 @@ export function LibraryPage() {
               </>
             )}
           </div>
-          {ruleStatus && <p className="notice small" role="status">{ruleStatus}</p>}
         </div>
       )}
 
-      {!showHideRules && ruleStatus && <p className="notice small" role="status">{ruleStatus}</p>}
+      {ruleStatus && <p className="notice small" role="status">{ruleStatus}</p>}
 
       <div className="tabs" role="tablist">
         <button role="tab" aria-selected={tab === 'words'} className={tab === 'words' ? 'active' : ''}
-          onClick={() => switchTab('words')}>Słowa ({words.length - hiddenCount}{hiddenCount > 0 ? ` / ${words.length}` : ''})</button>
+          onClick={() => switchTab('words')}>Słowa ({wordsInScope.length - hiddenCount}{hiddenCount > 0 ? ` / ${wordsInScope.length}` : ''})</button>
         <button role="tab" aria-selected={tab === 'sentences'} className={tab === 'sentences' ? 'active' : ''}
-          onClick={() => switchTab('sentences')}>Zdania ({sentences.length})</button>
+          onClick={() => switchTab('sentences')}>Zdania ({filteredSentences.length})</button>
       </div>
 
       <input
@@ -391,6 +541,17 @@ export function LibraryPage() {
                 <button type="button" className="btn small" onClick={() => void handleHideSelected(false)} disabled={selectedIds.size === 0}>
                   Odkryj ({selectedIds.size})
                 </button>
+                <select
+                  aria-label="Docelowa biblioteka przeniesienia"
+                  className="compact-select"
+                  value={effectiveMoveLib}
+                  onChange={(e) => setMoveTargetLibId(e.target.value)}
+                >
+                  {libraries.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+                </select>
+                <button type="button" className="btn small" onClick={() => void handleMoveSelected()} disabled={selectedIds.size === 0}>
+                  Przenieś
+                </button>
               </>
             )}
             <button type="button" className="btn small danger" onClick={() => void handleDeleteSelected()} disabled={selectedIds.size === 0}>
@@ -405,6 +566,7 @@ export function LibraryPage() {
           {filteredWords.slice(0, limit).map((w) => {
             const p = pMap.get(wordKey(w.id));
             const sCount = sentenceCount.get(w.id) ?? 0;
+            const libName = libsById.get(wordLibraryId(w))?.name;
             return (
               <li key={w.id} className={`list-row ${w.hidden ? 'is-hidden-row' : ''}`}>
                 {selectMode && (
@@ -420,6 +582,7 @@ export function LibraryPage() {
                   <span className="hanzi-sm" lang="zh-CN">{w.hanzi}</span>
                   <span className="grow">
                     <span className="pinyin">{w.pinyin}</span> {w.meaningPl}
+                    {libraryFilter === 'all' && libName && <span className="badge ml">{libName}</span>}
                     {w.hidden && <span className="badge warn ml">ukryte</span>}
                     {w.topics.map((t) => <span key={t} className="badge ml">{t}</span>)}
                     {p?.difficult && <span className="badge warn ml">trudna</span>}

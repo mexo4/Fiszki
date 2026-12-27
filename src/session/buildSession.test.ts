@@ -100,4 +100,16 @@ describe('buildSessionCards', () => {
     const withHidden = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, includeHidden: true });
     expect(withHidden).toHaveLength(4);
   });
+
+  it('filtruje po wybranych bibliotekach (Prywatna, Anki lub obie)', () => {
+    const libWords = [
+      { ...makeWord('w1', '学', 1), libraryId: 'private' },
+      { ...makeWord('w2', '国', 1), libraryId: 'anki' },
+    ];
+    const onlyPrivate = buildSessionCards({ words: libWords, sentences: [], progress: emptyProgress, mode: 'words', scope: { type: 'all' }, libraryIds: ['private'] });
+    expect(onlyPrivate.map((c) => c.word.hanzi)).toEqual(['学']);
+
+    const both = buildSessionCards({ words: libWords, sentences: [], progress: emptyProgress, mode: 'words', scope: { type: 'all' }, libraryIds: ['private', 'anki'] });
+    expect(both).toHaveLength(2);
+  });
 });

@@ -4,7 +4,8 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { addWord, findPotentialDuplicates, updateWord, type WordInput } from '../../db/library';
 import { addWordsToDeck, decksOfWord } from '../../db/decks';
-import type { Word } from '../../model/types';
+import { listLibraries } from '../../db/libraries';
+import { PRIVATE_LIBRARY_ID, wordLibraryId, type Word } from '../../model/types';
 import { hasChinese, lookupWordOffline } from '../../autofill/dict';
 import { detectTopics } from '../../autofill/topics';
 import { translateChineseWordFallback, translateWordMeanings } from '../../autofill/translate';
@@ -22,8 +23,10 @@ export function WordEditPage() {
   const isNew = !id;
 
   const decks = useLiveQuery(() => db.decks.orderBy('name').toArray(), []);
+  const libraries = useLiveQuery(() => listLibraries(db), []);
 
   const [loaded, setLoaded] = useState(isNew);
+  const [libraryId, setLibraryId] = useState(PRIVATE_LIBRARY_ID);
   const [hanzi, setHanzi] = useState('');
   const [pinyin, setPinyin] = useState('');
   const [meaningPl, setMeaningPl] = useState('');
@@ -45,6 +48,7 @@ export function WordEditPage() {
       setHanzi(w.hanzi); setPinyin(w.pinyin); setMeaningPl(w.meaningPl);
       setExtraMeanings(w.extraMeanings); setHsk(w.hskLevel ? String(w.hskLevel) : '');
       setTopics(w.topics.join(', ')); setNotes(w.notes);
+      setLibraryId(wordLibraryId(w));
       setSelectedDeckIds(wordDecks.map((d) => d.id));
       initialHanzi.current = w.hanzi;
       touched.current = {
@@ -153,6 +157,7 @@ export function WordEditPage() {
       hanzi, pinyin, meaningPl, extraMeanings, notes,
       hskLevel: hsk ? Number(hsk) : null,
       topics: topics.split(/[,;]/),
+      libraryId,
     };
     try {
       if (isNew) {
@@ -224,6 +229,13 @@ export function WordEditPage() {
           />
         </label>
         <div className="form-row">
+          <label>Biblioteka
+            <select value={libraryId} onChange={(e) => setLibraryId(e.target.value)}>
+              {(libraries ?? []).map((lib) => (
+                <option key={lib.id} value={lib.id}>{lib.name}</option>
+              ))}
+            </select>
+          </label>
           <label>Poziom HSK
             <select value={hsk} onChange={(e) => { setHsk(e.target.value); touched.current.hsk = true; }}>
               <option value="">nieznany</option>

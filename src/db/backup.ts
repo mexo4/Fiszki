@@ -1,5 +1,6 @@
 import type { FiszkiDB } from './database';
-import type { Deck, DeckItem, Progress, Review, Sentence, Word } from '../model/types';
+import type { Deck, DeckItem, Library, Progress, Review, Sentence, Word } from '../model/types';
+import { ensureDefaultLibraries } from './libraries';
 
 /**
  * KOPIA ZAPASOWA (eksport i import JSON) + bezpieczne czyszczenie biblioteki.
@@ -15,16 +16,18 @@ export interface BackupData {
   reviews: Review[];
   decks: Deck[];
   deckItems: DeckItem[];
+  libraries?: Library[];
 }
 
 export async function exportBackup(db: FiszkiDB): Promise<BackupData> {
-  const [words, sentences, progress, reviews, decks, deckItems] = await Promise.all([
+  const [words, sentences, progress, reviews, decks, deckItems, libraries] = await Promise.all([
     db.words.toArray(),
     db.sentences.toArray(),
     db.progress.toArray(),
     db.reviews.toArray(),
     db.decks.toArray(),
     db.deckItems.toArray(),
+    db.libraries.toArray(),
   ]);
   return {
     format: 'fiszki-chinski-backup',
@@ -36,6 +39,7 @@ export async function exportBackup(db: FiszkiDB): Promise<BackupData> {
     reviews,
     decks,
     deckItems,
+    libraries,
   };
 }
 
@@ -68,9 +72,11 @@ export async function restoreBackup(
   backup: BackupData,
   mode: 'replace' | 'merge',
 ): Promise<{ words: number; sentences: number; decks: number }> {
-  await db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.decks, db.deckItems], async () => {
+  await db.transaction('rw', [db.libraries, db.words, db.sentences, db.progress, db.reviews, db.decks, db.deckItems], async () => {
+    const libs = backup.libraries ?? [];
     if (mode === 'replace') {
       await Promise.all([
+        db.libraries.clear(),
         db.words.clear(),
         db.sentences.clear(),
         db.progress.clear(),
@@ -78,6 +84,7 @@ export async function restoreBackup(
         db.decks.clear(),
         db.deckItems.clear(),
       ]);
+      if (libs.length > 0) await db.libraries.bulkPut(libs);
       await db.words.bulkPut(backup.words);
       await db.sentences.bulkPut(backup.sentences);
       await db.progress.bulkPut(backup.progress);
@@ -85,6 +92,7 @@ export async function restoreBackup(
       await db.decks.bulkPut(backup.decks);
       await db.deckItems.bulkPut(backup.deckItems);
     } else {
+      if (libs.length > 0) await db.libraries.bulkPut(libs);
       await db.words.bulkPut(backup.words);
       await db.sentences.bulkPut(backup.sentences);
       await db.progress.bulkPut(backup.progress);
@@ -94,10 +102,11 @@ export async function restoreBackup(
       await db.reviews.bulkAdd(backup.reviews.map(({ id: _ignored, ...rest }) => rest));
     }
   });
+  await ensureDefaultLibraries(db);
   return { words: backup.words.length, sentences: backup.sentences.length, decks: backup.decks.length };
 }
 
-/** Usuwa wszystkie dane z biblioteki (używane tylko po jawnym potwierdzeniu w Ustawieniach). */
+/** Usuwa wszystkie dane z biblioteki (zostawia domyślne biblioteki Prywatna i Anki). */
 export async function clearAllData(db: FiszkiDB): Promise<void> {
   await db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.decks, db.deckItems], async () => {
     await Promise.all([
@@ -109,6 +118,7 @@ export async function clearAllData(db: FiszkiDB): Promise<void> {
       db.deckItems.clear(),
     ]);
   });
+  await ensureDefaultLibraries(db);
 }
 
 export function downloadJson(data: unknown, filename: string): void {

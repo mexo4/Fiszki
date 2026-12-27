@@ -2,10 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
+import { listLibraries } from '../../db/libraries';
 import { progressMap, recordAnswer, setDifficult, undoAnswer } from '../../db/progress';
 import { buildSessionCards, shuffleArray, type StudyCard, type StudyMode, type StudyScope } from '../../session/buildSession';
+import {
+  clearActiveSession,
+  loadActiveSession,
+  resolveCardsFromKeys,
+  saveActiveSession,
+  type SavedStudySession,
+} from '../../session/activeSession';
 import { newId } from '../../model/id';
-import type { CardKey, Progress, ReviewResult } from '../../model/types';
+import { wordLibraryId, type CardKey, type Progress, type ReviewResult } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
 import { stopSpeech } from '../../tts/speech';
 
@@ -19,23 +27,24 @@ interface RoundAnswer {
 }
 
 /**
- * Widoki 5, 6, 7: konfiguracja sesji → fiszka (ciemny układ + automatyczne rundy powtórek) → podsumowanie.
- *
- * Mechanizm rund (relapse):
- *  - Po przejściu wszystkich kart w rundzie, jeśli zaznaczyłeś jakieś jako „Nie umiem”,
- *    aplikacja AUTOMATYCZNIE uruchamia kolejną rundę wyłącznie z tych nieumianych fiszek (losowo).
- *  - Fiszki ocenione jako „Umiem” NIE pojawiają się ponownie w tej sesji.
+ * Widoki 5, 6, 7: konfiguracja sesji (z wyborem bibliotek!) → fiszka (z zapisem postępu sesji
+ * po wyjściu z aplikacji oraz automatycznymi rundami powtórek) → podsumowanie.
  */
 export function StudyPage() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const autoStartMode = params.get('start') as StudyMode | null;
-  const didAutoStart = useRef(false);
+  const resumeRequested = params.get('wznow') === '1';
+  const initialBibParam = params.get('bib');
+  const didAutoAction = useRef(false);
 
   const [phase, setPhase] = useState<Phase>('config');
 
   // Konfiguracja sesji
   const [mode, setMode] = useState<StudyMode>(autoStartMode ?? 'both');
+  const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>(
+    initialBibParam ? [initialBibParam] : [],
+  ); // pusta lista = wszystkie biblioteki
   const [scopeType, setScopeType] = useState<'all' | 'deck' | 'hsk' | 'topic' | 'difficult' | 'range'>(
     (params.get('zakres') as 'difficult' | 'deck' | null) ?? 'all',
   );
@@ -64,16 +73,18 @@ export function StudyPage() {
   const [roundBanner, setRoundBanner] = useState('');
   const [localProgress, setLocalProgress] = useState<Map<CardKey, Progress>>(new Map());
   const [configError, setConfigError] = useState('');
+  const [savedSession, setSavedSession] = useState<SavedStudySession | null>(() => loadActiveSession());
 
   const library = useLiveQuery(async () => {
-    const [words, sentences, decks, deckItems, pMap] = await Promise.all([
+    const [libraries, words, sentences, decks, deckItems, pMap] = await Promise.all([
+      listLibraries(db),
       db.words.orderBy('createdAt').toArray(),
       db.sentences.orderBy('createdAt').toArray(),
       db.decks.orderBy('name').toArray(),
       db.deckItems.toArray(),
       progressMap(db),
     ]);
-    return { words, sentences, decks, deckItems, pMap };
+    return { libraries, words, sentences, decks, deckItems, pMap };
   });
 
   const topics = useMemo(() => {
@@ -94,22 +105,124 @@ export function StudyPage() {
     return { type: 'all' };
   }, [scopeType, library?.deckItems, deckId, hskLevel, topic, topics, rangeStart, rangeEnd]);
 
+  /** Zapisuje aktualny stan sesji, żeby po wyjściu i powrocie do aplikacji wrócić w to samo miejsce. */
+  const persistSessionSnapshot = useCallback((state: {
+    sessionId: string;
+    round: number;
+    index: number;
+    initialQueue: StudyCard[];
+    queue: StudyCard[];
+    masteredKeys: Set<CardKey>;
+    roundUnknownKeys: CardKey[];
+    unknownOverallKeys: CardKey[];
+    allAnswersCount: { known: number; unknown: number };
+    roundBanner: string;
+    shuffle: boolean;
+    autoRelapse: boolean;
+  }) => {
+    if (state.queue.length === 0) return;
+    const snap: SavedStudySession = {
+      sessionId: state.sessionId,
+      round: state.round,
+      index: state.index,
+      initialKeys: state.initialQueue.map((c) => c.cardKey),
+      queueKeys: state.queue.map((c) => c.cardKey),
+      masteredKeys: [...state.masteredKeys],
+      roundUnknownKeys: state.roundUnknownKeys,
+      unknownOverallKeys: state.unknownOverallKeys,
+      allAnswersCount: state.allAnswersCount,
+      roundBanner: state.roundBanner,
+      shuffle: state.shuffle,
+      autoRelapse: state.autoRelapse,
+      updatedAt: Date.now(),
+    };
+    saveActiveSession(snap);
+    setSavedSession(snap);
+  }, []);
+
   const beginQueue = useCallback((cards: StudyCard[], freshSession: boolean) => {
     if (freshSession) {
-      setSessionId(newId());
+      const sid = newId();
+      const emptySet = new Set<CardKey>();
+      setSessionId(sid);
       setInitialQueue(cards);
       setRound(1);
       setAllAnswersCount({ known: 0, unknown: 0 });
-      setMasteredKeys(new Set());
+      setMasteredKeys(emptySet);
       setUnknownCardsOverall(new Map());
       setRoundBanner('');
+      persistSessionSnapshot({
+        sessionId: sid,
+        round: 1,
+        index: 0,
+        initialQueue: cards,
+        queue: cards,
+        masteredKeys: emptySet,
+        roundUnknownKeys: [],
+        unknownOverallKeys: [],
+        allAnswersCount: { known: 0, unknown: 0 },
+        roundBanner: '',
+        shuffle,
+        autoRelapse,
+      });
     }
     setQueue(cards);
     setIndex(0);
     setFlipped(false);
     setRoundAnswers([]);
     setPhase('session');
-  }, []);
+  }, [persistSessionSnapshot, shuffle, autoRelapse]);
+
+  const resumeSavedSession = useCallback((snap: SavedStudySession) => {
+    if (!library) return;
+    const restoredQueue = resolveCardsFromKeys(snap.queueKeys, library.words, library.sentences);
+    if (restoredQueue.length === 0) {
+      clearActiveSession();
+      setSavedSession(null);
+      return;
+    }
+    const restoredInitial = resolveCardsFromKeys(snap.initialKeys, library.words, library.sentences);
+    const restoredUnknownOverall = new Map(
+      resolveCardsFromKeys(snap.unknownOverallKeys, library.words, library.sentences).map((c) => [c.cardKey, c]),
+    );
+    const safeIdx = Math.max(0, Math.min(restoredQueue.length - 1, snap.index));
+    // Odtwarzamy też odpowiedzi „nie umiem” z bieżącej rundy przed wznowieniem,
+    // żeby runda powtórek nie zgubiła kart oznaczonych jako „nie umiem” przed zamknięciem aplikacji!
+    const priorRoundUnknowns: RoundAnswer[] = resolveCardsFromKeys(
+      snap.roundUnknownKeys,
+      library.words,
+      library.sentences,
+    ).map((card) => ({
+      card,
+      result: 'unknown',
+      previous: library.pMap.get(card.cardKey) ?? {
+        cardKey: card.cardKey,
+        kind: card.kind,
+        knownCount: 0,
+        unknownCount: 0,
+        streak: 0,
+        lastReviewedAt: null,
+        difficult: false,
+      },
+      reviewId: -1,
+    }));
+
+    setSessionId(snap.sessionId);
+    setRound(snap.round);
+    setInitialQueue(restoredInitial.length > 0 ? restoredInitial : restoredQueue);
+    setQueue(restoredQueue);
+    setIndex(safeIdx);
+    setFlipped(false);
+    setRoundAnswers(priorRoundUnknowns);
+    setAllAnswersCount(snap.allAnswersCount);
+    setMasteredKeys(new Set(snap.masteredKeys));
+    setUnknownCardsOverall(restoredUnknownOverall);
+    setRoundBanner(snap.roundBanner);
+    setShuffle(snap.shuffle);
+    setAutoRelapse(snap.autoRelapse);
+    setLocalProgress(new Map(library.pMap));
+    setPhase('session');
+  }, [library]);
 
   const startSession = useCallback((overrideMode?: StudyMode) => {
     if (!library) return;
@@ -124,6 +237,7 @@ export function StudyPage() {
       limit: limit.trim() ? Math.max(1, Number(limit)) : null,
       onlyNotMastered,
       includeHidden,
+      libraryIds: selectedLibraryIds.length > 0 ? selectedLibraryIds : undefined,
     });
     if (cards.length === 0) {
       setConfigError('Brak fiszek spełniających wybrane kryteria.');
@@ -132,15 +246,28 @@ export function StudyPage() {
     setConfigError('');
     setLocalProgress(new Map(library.pMap));
     beginQueue(cards, true);
-  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, includeHidden, beginQueue]);
+  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered, includeHidden, selectedLibraryIds, beginQueue]);
 
   useEffect(() => {
-    if (!library || didAutoStart.current || !autoStartMode) return;
-    didAutoStart.current = true;
-    if (library.words.length > 0) {
-      startSession(autoStartMode);
+    if (!library || didAutoAction.current) return;
+    if (resumeRequested) {
+      didAutoAction.current = true;
+      const snap = loadActiveSession();
+      if (snap) resumeSavedSession(snap);
+      return;
     }
-  }, [library, autoStartMode, startSession]);
+    if (autoStartMode) {
+      didAutoAction.current = true;
+      if (library.words.length > 0) {
+        startSession(autoStartMode);
+      }
+    }
+  }, [library, resumeRequested, autoStartMode, resumeSavedSession, startSession]);
+
+  useEffect(() => {
+    document.body.classList.toggle('in-study-session', phase === 'session');
+    return () => { document.body.classList.remove('in-study-session'); };
+  }, [phase]);
 
   const currentCard = queue[index];
   const currentProgress = currentCard ? localProgress.get(currentCard.cardKey) : undefined;
@@ -148,12 +275,37 @@ export function StudyPage() {
   const knownPillCount = masteredKeys.size;
   const unknownPillCount = roundAnswers.filter((a) => a.result === 'unknown').length;
 
-  const startRelapseRound = useCallback((cardsToRetry: StudyCard[], nextRoundNumber: number) => {
+  const startRelapseRound = useCallback((
+    cardsToRetry: StudyCard[],
+    nextRoundNumber: number,
+    snapshotCtx?: {
+      mastered: Set<CardKey>;
+      unknownOverallKeys: CardKey[];
+      allAnswersCount: { known: number; unknown: number };
+    },
+  ) => {
     const nextQueue = shuffle ? shuffleArray(cardsToRetry) : cardsToRetry;
+    const banner = `Runda ${nextRoundNumber} · powtarzasz ${nextQueue.length} nieumianych fiszek`;
     setRound(nextRoundNumber);
-    setRoundBanner(`Runda ${nextRoundNumber} · powtarzasz ${nextQueue.length} nieumianych fiszek`);
+    setRoundBanner(banner);
     beginQueue(nextQueue, false);
-  }, [shuffle, beginQueue]);
+    if (snapshotCtx) {
+      persistSessionSnapshot({
+        sessionId,
+        round: nextRoundNumber,
+        index: 0,
+        initialQueue,
+        queue: nextQueue,
+        masteredKeys: snapshotCtx.mastered,
+        roundUnknownKeys: [],
+        unknownOverallKeys: snapshotCtx.unknownOverallKeys,
+        allAnswersCount: snapshotCtx.allAnswersCount,
+        roundBanner: banner,
+        shuffle,
+        autoRelapse,
+      });
+    }
+  }, [shuffle, beginQueue, persistSessionSnapshot, sessionId, initialQueue, autoRelapse]);
 
   const handleGrade = useCallback(async (result: ReviewResult) => {
     if (!currentCard) return;
@@ -166,12 +318,10 @@ export function StudyPage() {
     });
 
     const nextRoundAnswers = [...roundAnswers, { card: currentCard, result, previous, reviewId }];
-    setRoundAnswers(nextRoundAnswers);
-    setAllAnswersCount((prev) => ({
-      known: prev.known + (result === 'known' ? 1 : 0),
-      unknown: prev.unknown + (result === 'unknown' ? 1 : 0),
-    }));
-
+    const nextAllCount = {
+      known: allAnswersCount.known + (result === 'known' ? 1 : 0),
+      unknown: allAnswersCount.unknown + (result === 'unknown' ? 1 : 0),
+    };
     const nextMastered = new Set(masteredKeys);
     const nextUnknownMap = new Map(unknownCardsOverall);
     if (result === 'known') {
@@ -181,54 +331,105 @@ export function StudyPage() {
       nextMastered.delete(currentCard.cardKey);
       nextUnknownMap.set(currentCard.cardKey, currentCard);
     }
+
+    setRoundAnswers(nextRoundAnswers);
+    setAllAnswersCount(nextAllCount);
     setMasteredKeys(nextMastered);
     setUnknownCardsOverall(nextUnknownMap);
 
-    // Czy to była ostatnia karta w tej rundzie?
+    const roundUnknownKeys = nextRoundAnswers
+      .filter((a) => a.result === 'unknown')
+      .map((a) => a.card.cardKey);
+
     if (index + 1 >= queue.length) {
       const unknownFromThisRound = nextRoundAnswers
         .filter((a) => a.result === 'unknown')
         .map((a) => a.card);
 
       if (autoRelapse && unknownFromThisRound.length > 0) {
-        startRelapseRound(unknownFromThisRound, round + 1);
+        startRelapseRound(unknownFromThisRound, round + 1, {
+          mastered: nextMastered,
+          unknownOverallKeys: [...nextUnknownMap.keys()],
+          allAnswersCount: nextAllCount,
+        });
       } else {
+        clearActiveSession();
+        setSavedSession(null);
         setPhase('summary');
       }
     } else {
-      setIndex((i) => i + 1);
+      const nextIdx = index + 1;
+      setIndex(nextIdx);
       setFlipped(false);
+      persistSessionSnapshot({
+        sessionId,
+        round,
+        index: nextIdx,
+        initialQueue,
+        queue,
+        masteredKeys: nextMastered,
+        roundUnknownKeys,
+        unknownOverallKeys: [...nextUnknownMap.keys()],
+        allAnswersCount: nextAllCount,
+        roundBanner,
+        shuffle,
+        autoRelapse,
+      });
     }
-  }, [currentCard, index, queue.length, sessionId, roundAnswers, masteredKeys, unknownCardsOverall, autoRelapse, startRelapseRound, round]);
+  }, [
+    currentCard, index, queue, sessionId, roundAnswers, allAnswersCount,
+    masteredKeys, unknownCardsOverall, autoRelapse, startRelapseRound, round,
+    persistSessionSnapshot, initialQueue, roundBanner, shuffle,
+  ]);
 
   const handleUndo = useCallback(async () => {
     const last = roundAnswers[roundAnswers.length - 1];
     if (!last) return;
     stopSpeech();
-    await undoAnswer(db, last.previous, last.reviewId);
+    if (last.reviewId >= 0) {
+      await undoAnswer(db, last.previous, last.reviewId);
+    }
     setLocalProgress((prev) => {
       const m = new Map(prev);
       m.set(last.card.cardKey, last.previous);
       return m;
     });
-    setRoundAnswers((prev) => prev.slice(0, -1));
-    setAllAnswersCount((prev) => ({
-      known: Math.max(0, prev.known - (last.result === 'known' ? 1 : 0)),
-      unknown: Math.max(0, prev.unknown - (last.result === 'unknown' ? 1 : 0)),
-    }));
-    setMasteredKeys((prev) => {
-      const next = new Set(prev);
-      if (last.result === 'known') next.delete(last.card.cardKey);
-      return next;
-    });
-    setUnknownCardsOverall((prev) => {
-      const next = new Map(prev);
-      if (last.result === 'unknown') next.delete(last.card.cardKey);
-      return next;
-    });
-    setIndex((i) => Math.max(0, i - 1));
+    const nextRoundAnswers = roundAnswers.slice(0, -1);
+    const nextAllCount = {
+      known: Math.max(0, allAnswersCount.known - (last.result === 'known' ? 1 : 0)),
+      unknown: Math.max(0, allAnswersCount.unknown - (last.result === 'unknown' ? 1 : 0)),
+    };
+    const nextMastered = new Set(masteredKeys);
+    if (last.result === 'known') nextMastered.delete(last.card.cardKey);
+    const nextUnknownMap = new Map(unknownCardsOverall);
+    if (last.result === 'unknown') nextUnknownMap.delete(last.card.cardKey);
+
+    const prevIdx = Math.max(0, index - 1);
+    setRoundAnswers(nextRoundAnswers);
+    setAllAnswersCount(nextAllCount);
+    setMasteredKeys(nextMastered);
+    setUnknownCardsOverall(nextUnknownMap);
+    setIndex(prevIdx);
     setFlipped(false);
-  }, [roundAnswers]);
+
+    persistSessionSnapshot({
+      sessionId,
+      round,
+      index: prevIdx,
+      initialQueue,
+      queue,
+      masteredKeys: nextMastered,
+      roundUnknownKeys: nextRoundAnswers.filter((a) => a.result === 'unknown').map((a) => a.card.cardKey),
+      unknownOverallKeys: [...nextUnknownMap.keys()],
+      allAnswersCount: nextAllCount,
+      roundBanner,
+      shuffle,
+      autoRelapse,
+    });
+  }, [
+    roundAnswers, allAnswersCount, masteredKeys, unknownCardsOverall, index,
+    persistSessionSnapshot, sessionId, round, initialQueue, queue, roundBanner, shuffle, autoRelapse,
+  ]);
 
   const handleToggleDifficult = useCallback(async () => {
     if (!currentCard) return;
@@ -251,17 +452,12 @@ export function StudyPage() {
   }, [currentCard, localProgress]);
 
   useEffect(() => {
-    document.body.classList.toggle('in-study-session', phase === 'session');
-    return () => { document.body.classList.remove('in-study-session'); };
-  }, [phase]);
-
-  useEffect(() => {
     if (phase !== 'session') return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (e.code === 'Space' && !flipped) {
+      if (e.code === 'Space') {
         e.preventDefault();
-        setFlipped(true);
+        setFlipped((f) => !f);
       } else if (flipped && e.key === '1') {
         void handleGrade('unknown');
       } else if (flipped && e.key === '2') {
@@ -274,16 +470,48 @@ export function StudyPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [phase, flipped, handleGrade, handleUndo]);
 
+  function toggleLibrarySelection(libId: string) {
+    setSelectedLibraryIds((prev) =>
+      prev.includes(libId) ? prev.filter((id) => id !== libId) : [...prev, libId],
+    );
+  }
+
   if (!library) return <p className="muted">Ładowanie…</p>;
 
-  const activeWordsCount = (library?.words ?? []).filter((w) => !w.hidden).length;
-  const hiddenWordsCount = (library?.words.length ?? 0) - activeWordsCount;
+  const activeWordsCount = library.words.filter((w) => !w.hidden).length;
+  const hiddenWordsCount = library.words.length - activeWordsCount;
 
   // === WIDOK 5: KONFIGURACJA SESJI ===
   if (phase === 'config') {
     return (
       <section>
         <h1>Konfiguracja nauki</h1>
+
+        {savedSession && (
+          <div className="card resume-card">
+            <div className="deck-row">
+              <div className="grow">
+                <strong>Masz zapisaną sesję w toku</strong>
+                <div className="small muted">
+                  Karta {savedSession.index + 1} / {savedSession.queueKeys.length} · Runda {savedSession.round} · Umiem: {savedSession.masteredKeys.length}
+                </div>
+              </div>
+              <div className="actions tight">
+                <button className="btn primary small" type="button" onClick={() => resumeSavedSession(savedSession)}>
+                  Wznów sesję
+                </button>
+                <button
+                  className="btn small"
+                  type="button"
+                  onClick={() => { clearActiveSession(); setSavedSession(null); }}
+                >
+                  Odrzuć
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {library.words.length === 0 ? (
           <div className="card">
             <p>Biblioteka jest pusta. Najpierw dodaj słowa lub zaimportuj plik .apkg / CSV / TSV.</p>
@@ -294,6 +522,26 @@ export function StudyPage() {
           </div>
         ) : (
           <div className="card form">
+            <fieldset className="fieldset">
+              <legend className="small muted">Biblioteki do nauki (brak zaznaczeń = wszystkie)</legend>
+              <div className="chip-row">
+                {library.libraries.map((lib) => {
+                  const count = library.words.filter((w) => wordLibraryId(w) === lib.id && (includeHidden || !w.hidden)).length;
+                  const checked = selectedLibraryIds.includes(lib.id);
+                  return (
+                    <label key={lib.id} className="chip-check">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleLibrarySelection(lib.id)}
+                      />
+                      <span>{lib.name} ({count})</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+
             <label>Tryb nauki
               <select value={mode} onChange={(e) => setMode(e.target.value as StudyMode)}>
                 <option value="words">Same słowa</option>
@@ -305,7 +553,7 @@ export function StudyPage() {
             <label>Zakres
               <select value={scopeType} onChange={(e) => setScopeType(e.target.value as typeof scopeType)}>
                 <option value="all">
-                  Cała biblioteka ({activeWordsCount} aktywnych{hiddenWordsCount > 0 ? `, ${hiddenWordsCount} ukrytych` : ''}, {library.sentences.length} zdań)
+                  Cały wybrany zbiór ({activeWordsCount} aktywnych{hiddenWordsCount > 0 ? `, ${hiddenWordsCount} ukrytych` : ''}, {library.sentences.length} zdań)
                 </option>
                 <option value="deck">Wybrany zestaw</option>
                 <option value="hsk">Poziom HSK</option>
@@ -399,7 +647,7 @@ export function StudyPage() {
             type="button"
             className="circle-btn"
             aria-label="Zakończ sesję"
-            title="Zakończ sesję"
+            title="Zapisz postęp i wyjdź do podsumowania"
             onClick={() => { stopSpeech(); setPhase('summary'); }}
           >
             ✕
@@ -442,7 +690,6 @@ export function StudyPage() {
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
         >
           <div className="flip-inner">
-            {/* PRZÓD KARTY */}
             <div className="q-card flip-face flip-front">
               <div className="q-card-tools">
                 <SpeakButton
@@ -471,7 +718,6 @@ export function StudyPage() {
               </div>
             </div>
 
-            {/* TYŁ KARTY */}
             <div className="q-card flip-face flip-back">
               <div className="q-card-tools">
                 <SpeakButton
@@ -582,6 +828,17 @@ export function StudyPage() {
       </div>
       <p className="muted">Łącznie ocen w tej sesji: <strong>{totalReviews}</strong> · skuteczność: <strong>{acc}%</strong>.</p>
 
+      {savedSession && (
+        <div className="card resume-card">
+          <div className="deck-row">
+            <span className="small grow">Postęp sesji jest zapisany — możesz ją kontynuować od karty {savedSession.index + 1} / {savedSession.queueKeys.length}.</span>
+            <button className="btn primary small" type="button" onClick={() => resumeSavedSession(savedSession)}>
+              Wznów dalej
+            </button>
+          </div>
+        </div>
+      )}
+
       {remainingUnknown.length > 0 && (
         <div className="card">
           <h3>Do powtórki ({remainingUnknown.length})</h3>
@@ -599,7 +856,11 @@ export function StudyPage() {
             <button
               className="btn primary"
               type="button"
-              onClick={() => startRelapseRound(remainingUnknown, round + 1)}
+              onClick={() => startRelapseRound(remainingUnknown, round + 1, {
+                mastered: masteredKeys,
+                unknownOverallKeys: [...unknownCardsOverall.keys()],
+                allAnswersCount,
+              })}
             >
               Powtórz nieumiane ({remainingUnknown.length})
             </button>
@@ -617,7 +878,9 @@ export function StudyPage() {
             Powtórz całą sesję
           </button>
         )}
-        <button className="btn" type="button" onClick={() => setPhase('config')}>Nowa sesja</button>
+        <button className="btn" type="button" onClick={() => { clearActiveSession(); setSavedSession(null); setPhase('config'); }}>
+          Nowa sesja
+        </button>
         <Link className="btn" to="/statystyki">Statystyki</Link>
         <Link className="btn" to="/">Start</Link>
       </div>

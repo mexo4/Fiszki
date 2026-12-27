@@ -4,7 +4,7 @@ import { addWordsToDeck, createDeck } from '../db/decks';
 import { generatePinyin, lookupWordSync } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
 import { newId } from '../model/id';
-import type { Sentence, Word } from '../model/types';
+import { ANKI_LIBRARY_ID, PRIVATE_LIBRARY_ID, type Sentence, type Word } from '../model/types';
 
 /**
  * IMPORT DANYCH (CSV / TSV oraz .apkg)
@@ -368,8 +368,9 @@ export function buildImportPreview(
 export async function executeImport(
   db: FiszkiDB,
   preview: ImportPreview,
-  options: { skipDuplicates: boolean; createDeckName?: string },
+  options: { skipDuplicates: boolean; createDeckName?: string; libraryId?: string },
 ): Promise<ImportResult> {
+  const targetLibraryId = options.libraryId?.trim() || ANKI_LIBRARY_ID;
   const existing = await db.words.toArray();
   const wordIdByHanzi = new Map(existing.map((w) => [w.hanzi.trim(), w.id]));
 
@@ -402,6 +403,7 @@ export async function executeImport(
       hskLevel: w.hskLevel,
       topics: normalizeTopics(w.topics),
       notes: w.notes.trim(),
+      libraryId: targetLibraryId || PRIVATE_LIBRARY_ID,
       createdAt: baseNow + i,
       updatedAt: baseNow + i,
     };

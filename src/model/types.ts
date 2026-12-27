@@ -9,6 +9,18 @@
 /** Rodzaj fiszki. Słowo i zdanie to dwa osobne typy kart. */
 export type CardKind = 'word' | 'sentence';
 
+export const PRIVATE_LIBRARY_ID = 'private';
+export const ANKI_LIBRARY_ID = 'anki';
+
+/** Biblioteka (główny zbiór słów, np. Prywatna, Anki lub własna). */
+export interface Library {
+  id: string;
+  name: string;
+  description: string;
+  isBuiltin?: boolean;
+  createdAt: number;
+}
+
 /** Słowo – podstawowa jednostka nauki. */
 export interface Word {
   id: string;
@@ -19,9 +31,14 @@ export interface Word {
   hskLevel: number | null; // 1–9; null = poziom NIEZNANY (nie zgadujemy!)
   topics: string[]; // np. ["szkoła"]; pusta tablica = temat nieuzupełniony
   notes: string;
+  libraryId?: string; // do której biblioteki należy (domyślnie 'private')
   hidden?: boolean; // true = ukryte (pomijane w nauce i domyślnym widoku biblioteki)
   createdAt: number; // znacznik czasu (ms) – służy też do grupowania „wg kolejności dodania”
   updatedAt: number;
+}
+
+export function wordLibraryId(word: Pick<Word, 'libraryId'>): string {
+  return word.libraryId || PRIVATE_LIBRARY_ID;
 }
 
 /**

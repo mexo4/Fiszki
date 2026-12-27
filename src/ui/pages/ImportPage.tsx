@@ -2,7 +2,9 @@ import { useEffect, useMemo, useState, type ChangeEvent } from 'react';
 import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
+import { createLibrary, listLibraries } from '../../db/libraries';
 import { loadHskDict } from '../../autofill/dict';
+import { ANKI_LIBRARY_ID } from '../../model/types';
 import {
   buildImportPreview,
   executeImport,
@@ -38,6 +40,9 @@ const FIELD_LABELS: Array<{ value: ImportField; label: string }> = [
  */
 export function ImportPage() {
   const existingWords = useLiveQuery(() => db.words.toArray(), []);
+  const libraries = useLiveQuery(() => listLibraries(db), []);
+  const [targetLibraryId, setTargetLibraryId] = useState(ANKI_LIBRARY_ID);
+  const [newLibName, setNewLibName] = useState('');
   const [rawText, setRawText] = useState('');
   const [delimiter, setDelimiter] = useState<'auto' | Delimiter>('auto');
   const [mapping, setMapping] = useState<ImportMapping | null>(null);
@@ -117,13 +122,23 @@ export function ImportPage() {
     if (!preview) return;
     setBusy(true);
     try {
+      let libId = targetLibraryId;
+      if (targetLibraryId === '__new__') {
+        const createdLib = await createLibrary(db, newLibName);
+        libId = createdLib.id;
+        setTargetLibraryId(libId);
+        setNewLibName('');
+      }
       const res = await executeImport(db, preview, {
         skipDuplicates,
         createDeckName: createDeckName.trim() || undefined,
+        libraryId: libId,
       });
       setResult(res);
       setApkgPreview(null);
       setRawText('');
+    } catch (err) {
+      setErrorMsg((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -236,6 +251,25 @@ export function ImportPage() {
             />
             <span>Pomijaj potencjalne duplikaty (te same hanzi)</span>
           </label>
+
+          <label>Docelowa biblioteka
+            <select value={targetLibraryId} onChange={(e) => setTargetLibraryId(e.target.value)}>
+              {(libraries ?? []).map((lib) => (
+                <option key={lib.id} value={lib.id}>{lib.name}</option>
+              ))}
+              <option value="__new__">+ Utwórz nową bibliotekę…</option>
+            </select>
+          </label>
+          {targetLibraryId === '__new__' && (
+            <label>Nazwa nowej biblioteki
+              <input
+                value={newLibName}
+                onChange={(e) => setNewLibName(e.target.value)}
+                placeholder="np. Podręcznik HSK 2"
+                required
+              />
+            </label>
+          )}
 
           <label>Utwórz zestaw z zaimportowanych słów (opcjonalnie)
             <input

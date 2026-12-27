@@ -1,6 +1,6 @@
 import type { FiszkiDB } from './database';
 import { exportBackup, restoreBackup, validateBackup, type BackupData } from './backup';
-import type { CardKey, Deck, DeckItem, Progress, Review, Sentence, Word } from '../model/types';
+import type { CardKey, Deck, DeckItem, Library, Progress, Review, Sentence, Word } from '../model/types';
 
 /**
  * SYNCHRONIZACJA MIĘDZY KOMPUTEREM A TELEFONEM
@@ -77,6 +77,13 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     if (!reviewsMap.has(key)) reviewsMap.set(key, r);
   }
 
+  // Biblioteki: suma po id.
+  const libsMap = new Map<string, Library>();
+  for (const l of local.libraries ?? []) libsMap.set(l.id, l);
+  for (const l of remote.libraries ?? []) {
+    if (!libsMap.has(l.id)) libsMap.set(l.id, l);
+  }
+
   return {
     format: 'fiszki-chinski-backup',
     version: 1,
@@ -87,6 +94,7 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     reviews: [...reviewsMap.values()].sort((a, b) => a.at - b.at),
     decks: [...decksMap.values()],
     deckItems: [...deckItemsMap.values()],
+    libraries: [...libsMap.values()],
   };
 }
 

@@ -1,6 +1,5 @@
 import type { FiszkiDB } from './database';
-import type { Sentence, Word } from '../model/types';
-import { sentenceKey, wordKey } from '../model/types';
+import { PRIVATE_LIBRARY_ID, sentenceKey, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
 import { newId } from '../model/id';
 
 /**
@@ -25,6 +24,7 @@ export interface WordInput {
   hskLevel?: number | null;
   topics?: string[];
   notes?: string;
+  libraryId?: string;
 }
 
 export interface SentenceInput {
@@ -60,6 +60,7 @@ export async function addWord(db: FiszkiDB, input: WordInput, now = Date.now()):
     hskLevel: normalizeHsk(input.hskLevel),
     topics: normalizeTopics(input.topics),
     notes: input.notes?.trim() ?? '',
+    libraryId: input.libraryId?.trim() || PRIVATE_LIBRARY_ID,
     createdAt: now,
     updatedAt: now,
   };
@@ -79,6 +80,7 @@ export async function updateWord(db: FiszkiDB, id: string, patch: Partial<WordIn
     hskLevel: patch.hskLevel !== undefined ? normalizeHsk(patch.hskLevel) : existing.hskLevel,
     topics: patch.topics !== undefined ? normalizeTopics(patch.topics) : existing.topics,
     notes: patch.notes !== undefined ? patch.notes.trim() : existing.notes,
+    libraryId: patch.libraryId !== undefined ? (patch.libraryId.trim() || PRIVATE_LIBRARY_ID) : wordLibraryId(existing),
     updatedAt: Date.now(),
   };
   if (!updated.hanzi) throw new ValidationError('Słowo musi mieć chińskie znaki (hanzi).');
@@ -148,16 +150,20 @@ export type HideDirection = 'after' | 'before';
  * Ogólna reguła ukrywania względem wybranego słowa granicznego (w kolejności dodania):
  *  - 'after': ukrywa wszystkie słowa PO wskazanym słowie (np. po „国”),
  *  - 'before': ukrywa wszystkie słowa PRZED wskazanym słowem.
- * Gdy `resetOpposite` jest true, słowa po przeciwnej stronie granicy stają się widoczne.
+ * Gdy `libraryId` jest podane, działa wyłącznie w tej bibliotece (nie rusza innych bibliotek).
  */
 export async function applyHiddenCutoffRule(
   db: FiszkiDB,
   cutoffWordId: string,
   direction: HideDirection,
   resetOpposite = true,
+  libraryId?: string,
 ): Promise<{ hiddenTotal: number; visibleTotal: number }> {
   return db.transaction('rw', db.words, async () => {
-    const all = await db.words.orderBy('createdAt').toArray();
+    let all = await db.words.orderBy('createdAt').toArray();
+    if (libraryId) {
+      all = all.filter((w) => wordLibraryId(w) === libraryId);
+    }
     const idx = all.findIndex((w) => w.id === cutoffWordId);
     if (idx < 0) throw new ValidationError('Nie znaleziono wskazanego słowa granicznego.');
 
@@ -187,11 +193,14 @@ export async function applyHiddenCutoffRule(
   });
 }
 
-/** Odkrywa kolejne N ukrytych słów (zaczynając od najwcześniej dodanych). */
-export async function unhideNextWords(db: FiszkiDB, count: number): Promise<number> {
+/** Odkrywa kolejne N ukrytych słów (zaczynając od najwcześniej dodanych, opcjonalnie w jednej bibliotece). */
+export async function unhideNextWords(db: FiszkiDB, count: number, libraryId?: string): Promise<number> {
   if (count <= 0) return 0;
   return db.transaction('rw', db.words, async () => {
-    const all = await db.words.orderBy('createdAt').toArray();
+    let all = await db.words.orderBy('createdAt').toArray();
+    if (libraryId) {
+      all = all.filter((w) => wordLibraryId(w) === libraryId);
+    }
     const targets = all.filter((w) => w.hidden).slice(0, count);
     if (targets.length === 0) return 0;
     const now = Date.now();
