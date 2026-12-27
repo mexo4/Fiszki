@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
@@ -21,6 +21,15 @@ import { SpeakButton } from '../components/SpeakButton';
 import { speakChinese, stopSpeech, unlockSpeech } from '../../tts/speech';
 
 type Phase = 'config' | 'session' | 'summary';
+
+/** Klasa rozmiaru tekstu na przodzie karty (krótkie zdania większe, długie mniejsze). */
+function frontClassFor(text: string, isSentence: boolean): string {
+  if (!isSentence) return 'q-word';
+  const len = text.replace(/[\s\u3000-\u303f\uff00-\uffef,.!?;:]/g, '').length;
+  if (len <= 6) return 'q-sent q-sent-short';
+  if (len <= 12) return 'q-sent q-sent-med';
+  return 'q-sent q-sent-long';
+}
 
 interface RoundAnswer {
   card: StudyCard;
@@ -91,22 +100,35 @@ export function StudyPage() {
   const [autoAdvance, setAutoAdvance] = useState(false);
   const autoAdvanceTimer = useRef<number | null>(null);
 
-  // Gest przesuwania 2D jak na nagraniu z Quizleta (lewo = Nadal się uczę, prawo = Umiem)
-  const [drag, setDrag] = useState({ x: 0, y: 0 });
-  const dragX = drag.x;
-  const [isDragging, setIsDragging] = useState(false);
+  // Gest przesuwania (lewo = Nadal się uczę, prawo = Umiem).
+  // Pozycja karty jest trzymana w refach i nakładana bezpośrednio na DOM w requestAnimationFrame —
+  // bez re-renderu Reacta przy każdym ruchu palca, dzięki czemu animacja chodzi płynnie (60/120 fps).
+  const [dragDir, setDragDir] = useState<'left' | 'right' | null>(null);
   const [flyOut, setFlyOut] = useState<'left' | 'right' | null>(null);
-  const swipeTimer = useRef<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const underRef = useRef<HTMLDivElement | null>(null);
+  const overlayLeftRef = useRef<HTMLDivElement | null>(null);
+  const overlayRightRef = useRef<HTMLDivElement | null>(null);
+  const dragPos = useRef({ x: 0, y: 0 });
+  const dragDirRef = useRef<'left' | 'right' | null>(null);
+  const motionRaf = useRef<number | null>(null);
+  const dragFrame = useRef<number | null>(null);
+  const pendingPos = useRef({ x: 0, y: 0 });
+  const flyingRef = useRef(false);
   const lastAutoSpokenId = useRef('');
-  const pointerRef = useRef<{
-    active: boolean;
-    pointerId: number;
-    startX: number;
-    startY: number;
-    startTime: number;
-    isHorizontal: boolean;
-    moved: boolean;
-  }>({ active: false, pointerId: -1, startX: 0, startY: 0, startTime: 0, isHorizontal: false, moved: false });
+  const pointerRef = useRef({
+    active: false,
+    pointerId: -1,
+    originX: 0,
+    originY: 0,
+    downX: 0,
+    downY: 0,
+    downT: 0,
+    lastX: 0,
+    lastT: 0,
+    vx: 0,
+    moved: false,
+  });
 
   const library = useLiveQuery(async () => {
     const [libraries, words, sentences, decks, deckItems, pMap] = await Promise.all([
@@ -212,9 +234,8 @@ export function StudyPage() {
     setQueue(cards);
     setIndex(0);
     setFlipped(false);
-    setDrag({ x: 0, y: 0 });
-    setIsDragging(false);
     setFlyOut(null);
+    flyingRef.current = false;
     setRoundAnswers([]);
     setPhase('session');
   }, [persistSessionSnapshot, shuffle, autoRelapse]);
@@ -463,17 +484,38 @@ export function StudyPage() {
     }
   }, [shuffle, beginQueue, persistSessionSnapshot, sessionId, initialQueue, autoRelapse]);
 
-  const handleGrade = useCallback(async (result: ReviewResult) => {
+  const handleGrade = useCallback((result: ReviewResult) => {
     if (!currentCard) return;
     stopSpeech();
-    const { previous, next, reviewId } = await recordAnswer(db, currentCard.cardKey, result, sessionId);
+    const cardToGrade = currentCard;
+    const existing = localProgress.get(cardToGrade.cardKey);
+    const previous: Progress = existing
+      ? { ...existing }
+      : {
+          cardKey: cardToGrade.cardKey,
+          kind: cardToGrade.kind,
+          knownCount: 0,
+          unknownCount: 0,
+          streak: 0,
+          lastReviewedAt: null,
+          difficult: false,
+        };
+    const optimisticNext: Progress = {
+      ...previous,
+      knownCount: previous.knownCount + (result === 'known' ? 1 : 0),
+      unknownCount: previous.unknownCount + (result === 'unknown' ? 1 : 0),
+      streak: result === 'known' ? previous.streak + 1 : 0,
+      lastReviewedAt: Date.now(),
+    };
+
     setLocalProgress((prev) => {
       const m = new Map(prev);
-      m.set(currentCard.cardKey, next);
+      m.set(cardToGrade.cardKey, optimisticNext);
       return m;
     });
 
-    const nextRoundAnswers = [...roundAnswers, { card: currentCard, result, previous, reviewId }];
+    const answerEntry: RoundAnswer = { card: cardToGrade, result, previous, reviewId: -1 };
+    const nextRoundAnswers = [...roundAnswers, answerEntry];
     const nextAllCount = {
       known: allAnswersCount.known + (result === 'known' ? 1 : 0),
       unknown: allAnswersCount.unknown + (result === 'unknown' ? 1 : 0),
@@ -481,17 +523,27 @@ export function StudyPage() {
     const nextMastered = new Set(masteredKeys);
     const nextUnknownMap = new Map(unknownCardsOverall);
     if (result === 'known') {
-      nextMastered.add(currentCard.cardKey);
-      nextUnknownMap.delete(currentCard.cardKey);
+      nextMastered.add(cardToGrade.cardKey);
+      nextUnknownMap.delete(cardToGrade.cardKey);
     } else {
-      nextMastered.delete(currentCard.cardKey);
-      nextUnknownMap.set(currentCard.cardKey, currentCard);
+      nextMastered.delete(cardToGrade.cardKey);
+      nextUnknownMap.set(cardToGrade.cardKey, cardToGrade);
     }
 
     setRoundAnswers(nextRoundAnswers);
     setAllAnswersCount(nextAllCount);
     setMasteredKeys(nextMastered);
     setUnknownCardsOverall(nextUnknownMap);
+
+    // Zapis do IndexedDB w tle — bez blokowania klatki animacji!
+    void recordAnswer(db, cardToGrade.cardKey, result, sessionId).then(({ next, reviewId }) => {
+      answerEntry.reviewId = reviewId;
+      setLocalProgress((prev) => {
+        const m = new Map(prev);
+        m.set(cardToGrade.cardKey, next);
+        return m;
+      });
+    });
 
     const roundUnknownKeys = nextRoundAnswers
       .filter((a) => a.result === 'unknown')
@@ -533,7 +585,7 @@ export function StudyPage() {
       });
     }
   }, [
-    currentCard, index, queue, sessionId, roundAnswers, allAnswersCount,
+    currentCard, localProgress, index, queue, sessionId, roundAnswers, allAnswersCount,
     masteredKeys, unknownCardsOverall, autoRelapse, startRelapseRound, round,
     persistSessionSnapshot, initialQueue, roundBanner, shuffle,
   ]);
@@ -716,23 +768,149 @@ export function StudyPage() {
     });
   }, [currentCard, localProgress]);
 
-  const triggerAnimatedGrade = useCallback((result: ReviewResult) => {
-    if (flyOut) return;
+  /** Bezpośrednia aktualizacja DOM podczas przeciągania (zero re-renderów Reacta, 60/120 fps). */
+  const applyDragVisuals = useCallback((x: number, y: number, immediate: boolean) => {
+    dragPos.current = { x, y };
+    const wrap = wrapRef.current;
+    const under = underRef.current;
+    const ovL = overlayLeftRef.current;
+    const ovR = overlayRightRef.current;
+
+    const absX = Math.abs(x);
+    const progress = Math.min(1, absX / 96);
+    const leftOp = x < -3 ? Math.min(1, (-x - 3) / 86) : 0;
+    const rightOp = x > 3 ? Math.min(1, (x - 3) / 86) : 0;
+
+    if (wrap) {
+      wrap.style.transition = immediate
+        ? 'none'
+        : 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease';
+      wrap.style.transform = x === 0 && y === 0
+        ? 'translate3d(0px, 0px, 0px) rotate(0deg)'
+        : `translate3d(${x.toFixed(2)}px, ${(y * 0.42).toFixed(2)}px, 0px) rotate(${(x * 0.036).toFixed(2)}deg)`;
+      wrap.style.opacity = '1';
+    }
+    if (under) {
+      const scale = 0.968 + 0.032 * progress;
+      const op = 0.58 + 0.42 * progress;
+      under.style.transition = immediate
+        ? 'none'
+        : 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease';
+      under.style.transform = `scale(${scale.toFixed(4)})`;
+      under.style.opacity = op.toFixed(3);
+    }
+    if (ovL) {
+      ovL.style.transition = immediate ? 'none' : 'opacity 0.24s ease';
+      ovL.style.opacity = leftOp.toFixed(3);
+    }
+    if (ovR) {
+      ovR.style.transition = immediate ? 'none' : 'opacity 0.24s ease';
+      ovR.style.opacity = rightOp.toFixed(3);
+    }
+
+    const nextDir: 'left' | 'right' | null = x < -22 ? 'left' : x > 22 ? 'right' : null;
+    if (dragDirRef.current !== nextDir) {
+      dragDirRef.current = nextDir;
+      setDragDir(nextDir);
+    }
+  }, []);
+
+  // Resetuj pozycję DOM synchronicznie przed pierwszym malowaniem nowej fiszki (zero mignięcia!).
+  useLayoutEffect(() => {
+    if (dragFrame.current) {
+      window.cancelAnimationFrame(dragFrame.current);
+      dragFrame.current = null;
+    }
+    if (motionRaf.current) {
+      window.clearTimeout(motionRaf.current);
+      motionRaf.current = null;
+    }
+    flyingRef.current = false;
+    dragPos.current = { x: 0, y: 0 };
+    dragDirRef.current = null;
+    setDragDir(null);
+    setFlyOut(null);
+
+    if (wrapRef.current) {
+      wrapRef.current.style.transition = 'none';
+      wrapRef.current.style.transform = 'translate3d(0px, 0px, 0px) rotate(0deg)';
+      wrapRef.current.style.opacity = '1';
+    }
+    if (underRef.current) {
+      underRef.current.style.transition = 'none';
+      underRef.current.style.transform = 'scale(0.968)';
+      underRef.current.style.opacity = '0.58';
+    }
+    if (overlayLeftRef.current) {
+      overlayLeftRef.current.style.transition = 'none';
+      overlayLeftRef.current.style.opacity = '0';
+    }
+    if (overlayRightRef.current) {
+      overlayRightRef.current.style.transition = 'none';
+      overlayRightRef.current.style.opacity = '0';
+    }
+  }, [round, index, currentCard?.cardKey]);
+
+  const triggerAnimatedGrade = useCallback((result: ReviewResult, flickVx = 0) => {
+    if (flyingRef.current) return;
+    flyingRef.current = true;
     unlockSpeech();
     setAutoAdvance(false);
-    setIsDragging(false);
-    setDrag({ x: 0, y: 0 });
-    setFlyOut(result === 'known' ? 'right' : 'left');
-    if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
-    swipeTimer.current = window.setTimeout(() => {
-      setFlyOut(null);
-      void handleGrade(result);
-    }, 230);
-  }, [flyOut, handleGrade]);
+    if (dragFrame.current) {
+      window.cancelAnimationFrame(dragFrame.current);
+      dragFrame.current = null;
+    }
+
+    const dir = result === 'known' ? 'right' : 'left';
+    const sign = dir === 'right' ? 1 : -1;
+    setFlyOut(dir);
+    dragDirRef.current = dir;
+    setDragDir(dir);
+
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 400;
+    const cur = dragPos.current;
+    const targetX = sign * Math.max(vw * 1.16, Math.abs(cur.x) + vw * 0.72);
+    const targetY = cur.y * 0.48 + 10;
+    const targetRot = sign * 15;
+    // Szybszy flick = krótszy czas wylotu, z krzywą ease-out zachowującą pęd palca bez żadnego przycięcia!
+    const speedBoost = Math.min(85, Math.abs(flickVx) * 42);
+    const durationMs = Math.round(Math.max(155, 235 - speedBoost));
+
+    const wrap = wrapRef.current;
+    const under = underRef.current;
+    const ovActive = dir === 'right' ? overlayRightRef.current : overlayLeftRef.current;
+    const ovOther = dir === 'right' ? overlayLeftRef.current : overlayRightRef.current;
+
+    if (ovOther) {
+      ovOther.style.transition = 'opacity 0.1s ease';
+      ovOther.style.opacity = '0';
+    }
+    if (ovActive) {
+      ovActive.style.transition = 'opacity 0.12s ease';
+      ovActive.style.opacity = '1';
+    }
+    if (under) {
+      under.style.transition = `transform ${durationMs}ms cubic-bezier(0.16, 0.88, 0.3, 1), opacity ${durationMs}ms ease`;
+      under.style.transform = 'scale(1)';
+      under.style.opacity = '1';
+    }
+    if (wrap) {
+      wrap.style.transition = `transform ${durationMs}ms cubic-bezier(0.12, 0.84, 0.26, 1), opacity ${Math.round(durationMs * 0.92)}ms ease-out`;
+      wrap.style.transform = `translate3d(${targetX.toFixed(1)}px, ${targetY.toFixed(1)}px, 0px) rotate(${targetRot}deg)`;
+      wrap.style.opacity = '0';
+    }
+
+    if (motionRaf.current) window.clearTimeout(motionRaf.current);
+    motionRaf.current = window.setTimeout(() => {
+      motionRaf.current = null;
+      handleGrade(result);
+    }, durationMs);
+  }, [handleGrade]);
 
   useEffect(() => {
     return () => {
-      if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
+      if (dragFrame.current) window.cancelAnimationFrame(dragFrame.current);
+      if (motionRaf.current) window.clearTimeout(motionRaf.current);
       if (hideToastTimer.current) window.clearTimeout(hideToastTimer.current);
       if (autoAdvanceTimer.current) window.clearTimeout(autoAdvanceTimer.current);
     };
@@ -740,38 +918,63 @@ export function StudyPage() {
 
   function onCardPointerDown(e: React.PointerEvent<HTMLDivElement>) {
     unlockSpeech();
-    if (flyOut) return;
+    if (flyingRef.current) return;
     if ((e.target as HTMLElement).closest('button, a')) return;
     setAutoAdvance(false);
+    const now = performance.now();
+    // Jeśli karta właśnie wracała sprężyście do środka, zatrzymaj ją płynnie pod palcem.
+    if (wrapRef.current) wrapRef.current.style.transition = 'none';
     pointerRef.current = {
       active: true,
       pointerId: e.pointerId,
-      startX: e.clientX,
-      startY: e.clientY,
-      startTime: Date.now(),
-      isHorizontal: false,
+      originX: e.clientX - dragPos.current.x,
+      originY: e.clientY - dragPos.current.y,
+      downX: e.clientX,
+      downY: e.clientY,
+      downT: now,
+      lastX: e.clientX,
+      lastT: now,
+      vx: 0,
       moved: false,
     };
   }
 
   function onCardPointerMove(e: React.PointerEvent<HTMLDivElement>) {
     const p = pointerRef.current;
-    if (!p.active || p.pointerId !== e.pointerId) return;
-    const dx = e.clientX - p.startX;
-    const dy = e.clientY - p.startY;
-    if (!p.isHorizontal) {
-      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
-        p.isHorizontal = true;
-        p.moved = true;
-        setIsDragging(true);
-        try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
-      } else if (Math.abs(dy) > 12) {
-        p.active = false;
-        return;
-      }
+    if (!p.active || p.pointerId !== e.pointerId || flyingRef.current) return;
+    const rawDx = e.clientX - p.downX;
+    const rawDy = e.clientY - p.downY;
+
+    if (!p.moved) {
+      if (Math.hypot(rawDx, rawDy) < 6) return;
+      p.moved = true;
+      // Ustaw punkt zerowy w miejscu startu ruchu — zero 10-pikselowego szarpnięcia!
+      p.originX = e.clientX - dragPos.current.x;
+      p.originY = e.clientY - dragPos.current.y;
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     }
-    if (p.isHorizontal) {
-      setDrag({ x: dx, y: dy });
+
+    const now = performance.now();
+    const dt = now - p.lastT;
+    if (dt > 0) {
+      const instVx = (e.clientX - p.lastX) / dt;
+      p.vx = p.vx * 0.35 + instVx * 0.65;
+      p.lastX = e.clientX;
+      p.lastT = now;
+    }
+
+    pendingPos.current = {
+      x: e.clientX - p.originX,
+      y: e.clientY - p.originY,
+    };
+
+    if (dragFrame.current === null) {
+      dragFrame.current = window.requestAnimationFrame(() => {
+        dragFrame.current = null;
+        if (!flyingRef.current) {
+          applyDragVisuals(pendingPos.current.x, pendingPos.current.y, true);
+        }
+      });
     }
   }
 
@@ -779,22 +982,43 @@ export function StudyPage() {
     const p = pointerRef.current;
     if (!p.active || p.pointerId !== e.pointerId) return;
     p.active = false;
-    const dx = e.clientX - p.startX;
-    const dy = e.clientY - p.startY;
-
-    if (p.isHorizontal) {
-      const elapsed = Math.max(1, Date.now() - p.startTime);
-      const velocity = Math.abs(dx) / elapsed;
-      if (dx >= 78 || (dx >= 40 && velocity > 0.42)) {
-        triggerAnimatedGrade('known');
-      } else if (dx <= -78 || (dx <= -40 && velocity > 0.42)) {
-        triggerAnimatedGrade('unknown');
-      } else {
-        setIsDragging(false);
-        setDrag({ x: 0, y: 0 });
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
       }
-    } else if (Math.hypot(dx, dy) < 10) {
+    } catch { /* ignore */ }
+
+    if (flyingRef.current) return;
+    if (dragFrame.current !== null) {
+      window.cancelAnimationFrame(dragFrame.current);
+      dragFrame.current = null;
+    }
+
+    const rawDx = e.clientX - p.downX;
+    const rawDy = e.clientY - p.downY;
+
+    if (!p.moved && Math.hypot(rawDx, rawDy) < 10) {
+      if (dragPos.current.x !== 0 || dragPos.current.y !== 0) {
+        applyDragVisuals(0, 0, false);
+      }
       setFlipped((f) => !f);
+      return;
+    }
+
+    const finalX = e.clientX - p.originX;
+    const finalY = e.clientY - p.originY;
+    dragPos.current = { x: finalX, y: finalY };
+
+    const totalDt = Math.max(1, performance.now() - p.downT);
+    const avgVx = finalX / totalDt;
+    const effectiveVx = Math.abs(p.vx) > Math.abs(avgVx) ? p.vx : avgVx;
+
+    if (finalX >= 76 || (finalX >= 34 && effectiveVx > 0.38)) {
+      triggerAnimatedGrade('known', effectiveVx);
+    } else if (finalX <= -76 || (finalX <= -34 && effectiveVx < -0.38)) {
+      triggerAnimatedGrade('unknown', effectiveVx);
+    } else {
+      applyDragVisuals(0, 0, false);
     }
   }
 
@@ -1082,10 +1306,10 @@ export function StudyPage() {
 
         <div className="q-pills">
           <span
-            className={`q-pill orange ${dragX < -22 || flyOut === 'left' ? 'plus-one' : ''}`}
+            className={`q-pill orange ${dragDir === 'left' || flyOut === 'left' ? 'plus-one' : ''}`}
             title="Nadal się uczę w tej rundzie"
           >
-            {dragX < -22 || flyOut === 'left' ? (
+            {dragDir === 'left' || flyOut === 'left' ? (
               <span className="pill-plus">+1</span>
             ) : (
               <span key={`u-${unknownPillCount}`} className="pill-num">{unknownPillCount}</span>
@@ -1095,10 +1319,10 @@ export function StudyPage() {
             <span className="q-round-pill" role="status">{roundBanner}</span>
           )}
           <span
-            className={`q-pill green ${dragX > 22 || flyOut === 'right' ? 'plus-one' : ''}`}
+            className={`q-pill green ${dragDir === 'right' || flyOut === 'right' ? 'plus-one' : ''}`}
             title="Umiem w tej sesji"
           >
-            {dragX > 22 || flyOut === 'right' ? (
+            {dragDir === 'right' || flyOut === 'right' ? (
               <span className="pill-plus">+1</span>
             ) : (
               <span key={`k-${knownPillCount}`} className="pill-num">{knownPillCount}</span>
@@ -1116,74 +1340,83 @@ export function StudyPage() {
         )}
 
         {(() => {
-          const leftProgress = flyOut === 'left' ? 1 : dragX < -4 ? Math.min(1, Math.abs(dragX) / 88) : 0;
-          const rightProgress = flyOut === 'right' ? 1 : dragX > 4 ? Math.min(1, dragX / 88) : 0;
-          const underScale = 0.978 + 0.022 * Math.max(leftProgress, rightProgress);
           const cleanedWordMeaning = stripDuplicatedPinyin(currentCard.word.pinyin, currentCard.word.meaningPl);
           const cleanedSentTranslation = isSentence
             ? stripDuplicatedPinyin(currentCard.sentence!.pinyin, currentCard.sentence!.translationPl)
             : '';
-          const sentCharLen = isSentence ? textToSpeak.replace(/[\s，。！？；：、,.!?;:]/g, '').length : 0;
-          const frontTextClass = !isSentence
-            ? 'q-word'
-            : sentCharLen <= 6
-              ? 'q-sent q-sent-short'
-              : sentCharLen <= 12
-                ? 'q-sent q-sent-med'
-                : 'q-sent q-sent-long';
+          const frontTextClass = frontClassFor(textToSpeak, Boolean(isSentence));
+          const nextCard = index + 1 < queue.length ? queue[index + 1] : null;
+          const nextIsSentence = Boolean(nextCard && nextCard.kind === 'sentence' && nextCard.sentence);
+          const nextText = nextCard
+            ? (nextIsSentence ? nextCard.sentence!.hanzi : nextCard.word.hanzi)
+            : '';
+          const nextFrontClass = frontClassFor(nextText, nextIsSentence);
 
           return (
             <div className="q-deck-stack">
-              {index + 1 < queue.length && (
+              {nextCard && (
                 <div
-                  className="q-under-card"
+                  ref={underRef}
+                  className="q-card q-under-card"
                   aria-hidden="true"
-                  style={{
-                    transform: `scale(${underScale.toFixed(4)})`,
-                    transition: isDragging ? 'none' : 'transform 0.3s cubic-bezier(0.2, 0.9, 0.3, 1)',
-                  }}
-                />
+                >
+                  <div className="q-card-tools">
+                    <span className="q-tool-btn" style={{ opacity: 0.7 }}>
+                      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                      </svg>
+                    </span>
+                    <div className="q-card-tools-right" style={{ opacity: 0.7 }}>
+                      <span className="q-tool-btn hide-card-btn">
+                        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                          <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                          <line x1="1" y1="1" x2="23" y2="23" />
+                        </svg>
+                      </span>
+                      <span className="q-tool-btn star-btn">
+                        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                        </svg>
+                      </span>
+                    </div>
+                  </div>
+                  <div className="q-card-center">
+                    <div className={nextFrontClass} lang="zh-CN">
+                      {nextText}
+                    </div>
+                  </div>
+                </div>
               )}
 
               <div
+                ref={wrapRef}
                 key={`${round}-${index}-${currentCard.cardKey}`}
-                className={`q-swipe-wrap ${flyOut ? `fly-${flyOut}` : ''}`}
-                style={
-                  flyOut
-                    ? undefined
-                    : {
-                        transform: `translate3d(${drag.x}px, ${drag.y * 0.42}px, 0) rotate(${drag.x * 0.036}deg)`,
-                        transition: isDragging ? 'none' : 'transform 0.38s cubic-bezier(0.2, 0.9, 0.28, 1)',
-                      }
-                }
+                className="q-swipe-wrap"
                 onPointerDown={onCardPointerDown}
                 onPointerMove={onCardPointerMove}
                 onPointerUp={onCardPointerEnd}
                 onPointerCancel={onCardPointerEnd}
               >
                 <div
+                  ref={overlayLeftRef}
                   className="q-swipe-overlay left"
-                  aria-hidden={leftProgress === 0}
-                  style={{
-                    opacity: leftProgress,
-                    transition: isDragging ? 'none' : 'opacity 0.26s ease',
-                  }}
+                  aria-hidden="true"
                 >
                   <span>Nadal się uczę</span>
                 </div>
                 <div
+                  ref={overlayRightRef}
                   className="q-swipe-overlay right"
-                  aria-hidden={rightProgress === 0}
-                  style={{
-                    opacity: rightProgress,
-                    transition: isDragging ? 'none' : 'opacity 0.26s ease',
-                  }}
+                  aria-hidden="true"
                 >
                   <span>Umiem</span>
                 </div>
 
                 <div
-                  className={`q-scene card-enter ${flipped ? 'is-flipped' : ''}`}
+                  className={`q-scene ${flipped ? 'is-flipped' : ''}`}
                   role="button"
                   tabIndex={0}
                   aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}

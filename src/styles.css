@@ -418,7 +418,7 @@ body.in-study-session .container {
   animation: slideDown 0.2s var(--ease-spring) both;
 }
 
-/* Stos kart i animacja przesuwania 1:1 jak na filmie z Quizleta */
+/* Stos kart i płynna 120fps animacja przesuwania (GPU transform + opacity, bez przeskoków) */
 .q-deck-stack {
   position: relative;
   flex: 1;
@@ -427,15 +427,22 @@ body.in-study-session .container {
   display: flex;
   padding: 0 0.25rem;
 }
-.q-under-card {
+.q-card.q-under-card {
   position: absolute;
   inset: 0 0.25rem;
-  background: #1e233c;
-  border: 1px solid #32395b;
+  width: auto;
+  height: auto;
+  background: #232842;
+  border: 1px solid #353c5e;
   border-radius: 24px;
   pointer-events: none;
   z-index: 0;
-  will-change: transform;
+  transform: scale(0.968);
+  opacity: 0.58;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.26);
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
 }
 .q-swipe-wrap {
   position: relative;
@@ -444,20 +451,10 @@ body.in-study-session .container {
   min-height: 240px;
   width: 100%;
   display: flex;
-  touch-action: pan-y;
-  will-change: transform;
-}
-.q-swipe-wrap.fly-left {
-  transform: translate3d(-120vw, 14px, 0) rotate(-14deg) !important;
-  opacity: 0;
-  transition: transform 0.24s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.22s ease !important;
-  pointer-events: none;
-}
-.q-swipe-wrap.fly-right {
-  transform: translate3d(120vw, 14px, 0) rotate(14deg) !important;
-  opacity: 0;
-  transition: transform 0.24s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.22s ease !important;
-  pointer-events: none;
+  touch-action: none;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
 }
 
 /* Pełnoekranowa półprzezroczysta nakładka na kartę („Nadal się uczę” / „Umiem”) jak na filmie z Quizleta */
@@ -836,7 +833,9 @@ main > section {
   height: 100%;
   display: grid;
   transform-style: preserve-3d;
-  transition: transform 0.38s cubic-bezier(0.2, 0.88, 0.32, 1);
+  -webkit-transform-style: preserve-3d;
+  will-change: transform;
+  transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .is-flipped > .flip-inner {
   transform: rotateY(180deg);
