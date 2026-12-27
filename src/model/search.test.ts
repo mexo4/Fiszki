@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sentenceMatches, stripTones, wordMatches } from './search';
+import { sentenceMatches, stripDuplicatedPinyin, stripTones, wordMatches } from './search';
 import type { Sentence, Word } from './types';
 
 const word: Word = {
@@ -36,5 +36,17 @@ describe('wyszukiwanie', () => {
     expect(sentenceMatches(sentence, 'tashiwode')).toBe(true);
     expect(sentenceMatches(sentence, 'nauczycielk')).toBe(true);
     expect(sentenceMatches(sentence, 'pociąg')).toBe(false);
+  });
+
+  it('stripDuplicatedPinyin czyści zdublowany pinyin ze znaczenia bez fałszywych trafień', () => {
+    expect(stripDuplicatedPinyin('ài', 'ài - to love')).toBe('to love');
+    expect(stripDuplicatedPinyin('zhēn', 'zhēn - really')).toBe('really');
+    expect(stripDuplicatedPinyin('dǒng', 'dǒng – to understand')).toBe('to understand');
+    expect(stripDuplicatedPinyin('dàng zuò', 'dàng zuò')).toBe('');
+    expect(stripDuplicatedPinyin('ne', '(ne) how about...?')).toBe('how about...?');
+    expect(stripDuplicatedPinyin('líng', 'zero (líng)')).toBe('zero');
+    expect(stripDuplicatedPinyin('èr liǎng', 'two (èr/liǎng)')).toBe('two');
+    expect(stripDuplicatedPinyin('ài', 'ài to love')).toBe('to love');
+    expect(stripDuplicatedPinyin('a', 'a book')).toBe('a book');
   });
 });

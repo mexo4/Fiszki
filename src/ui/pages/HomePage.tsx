@@ -5,6 +5,7 @@ import { db } from '../../db/database';
 import { listLibraries } from '../../db/libraries';
 import { loadSampleData } from '../../db/seed';
 import { clearActiveSession, loadActiveSession } from '../../session/activeSession';
+import { stripDuplicatedPinyin } from '../../model/search';
 import { wordLibraryId } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
 
@@ -143,7 +144,7 @@ export function HomePage() {
                 </div>
                 <div className="preview-card-body">
                   <div className="pinyin big">{previewWord.pinyin || '—'}</div>
-                  <div className="preview-meaning">{previewWord.meaningPl || '—'}</div>
+                  <div className="preview-meaning">{stripDuplicatedPinyin(previewWord.pinyin, previewWord.meaningPl) || '—'}</div>
                 </div>
                 {previewList.length > 1 && (
                   <div className="preview-arrows" onClick={(e) => e.stopPropagation()}>

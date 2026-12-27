@@ -100,8 +100,19 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
   } = options;
 
   const allowedLibs = libraryIds && libraryIds.length > 0 ? new Set(libraryIds) : null;
+  const hiddenWordIds = new Set<string>();
+  const hiddenHanzis = new Set<string>();
+  if (!includeHidden) {
+    for (const w of words) {
+      if (w.hidden) {
+        hiddenWordIds.add(w.id);
+        if (w.hanzi.trim()) hiddenHanzis.add(w.hanzi.trim());
+      }
+    }
+  }
+
   const baseWords = words.filter((w) => {
-    if (!includeHidden && w.hidden) return false;
+    if (!includeHidden && (w.hidden || hiddenHanzis.has(w.hanzi.trim()))) return false;
     if (allowedLibs && !allowedLibs.has(wordLibraryId(w))) return false;
     return true;
   });
@@ -113,6 +124,10 @@ export function buildSessionCards(options: BuildSessionOptions): StudyCard[] {
   const seenSentenceIds = new Set<string>();
   for (const s of sentences) {
     const linked = sentenceWordIds(s);
+    // Jeśli jakiekolwiek powiązane słowo (lub główne słowo zdania) jest ukryte, nie pokazuj tego zdania!
+    if (!includeHidden && (hiddenWordIds.has(s.wordId) || linked.some((wid) => hiddenWordIds.has(wid)))) {
+      continue;
+    }
     const matchingWordId = linked.find((wid) => wordsById.has(wid));
     if (!matchingWordId) continue;
     const primaryWord = wordsById.get(matchingWordId)!;

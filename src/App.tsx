@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { HashRouter, Link, NavLink, Route, Routes } from 'react-router';
 import { db } from './db/database';
+import { silentCleanWordMeanings } from './db/library';
 import { syncWithGist } from './db/sync';
 import { loadSettings, saveSettings } from './model/settings';
 import { HomePage } from './ui/pages/HomePage';
@@ -15,14 +16,16 @@ import { ImportPage } from './ui/pages/ImportPage';
 import { SettingsPage } from './ui/pages/SettingsPage';
 
 function AppLayout() {
-  // Cicha auto-synchronizacja w tle przy uruchomieniu aplikacji (wystarczy sam token).
+  // Ciche czyszczenie zdublowanego pinyinu (np. „ài - to love”) oraz auto-synchronizacja w tle.
   useEffect(() => {
+    void silentCleanWordMeanings(db).catch(() => {});
     const s = loadSettings();
     if (!s.syncAuto || !s.syncToken.trim() || !navigator.onLine) return;
     void syncWithGist(db, s.syncToken, s.syncGistId)
       .then((res) => {
         const latest = loadSettings();
         saveSettings({ ...latest, syncGistId: res.gistId, lastSyncedAt: res.syncedAt });
+        return silentCleanWordMeanings(db);
       })
       .catch(() => {
         // Offline / błąd sieci nie blokuje lokalnego działania aplikacji.

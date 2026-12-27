@@ -1,4 +1,4 @@
-import { parseCardKey, type CardKey, type Sentence, type Word } from '../model/types';
+import { parseCardKey, sentenceWordIds, type CardKey, type Sentence, type Word } from '../model/types';
 import type { StudyCard } from './buildSession';
 
 /**
@@ -77,13 +77,15 @@ export function clearActiveSession(): void {
   }
 }
 
-/** Odtwarza obiekty `StudyCard` z zapisanych kluczy (`w:<id>` / `s:<id>`), pomijając usunięte fiszki. */
+/** Odtwarza obiekty `StudyCard` z zapisanych kluczy (`w:<id>` / `s:<id>`), pomijając usunięte oraz ukryte fiszki. */
 export function resolveCardsFromKeys(
   keys: CardKey[],
   words: Word[],
   sentences: Sentence[],
 ): StudyCard[] {
   const wordsById = new Map(words.map((w) => [w.id, w]));
+  const hiddenWordIds = new Set(words.filter((w) => w.hidden).map((w) => w.id));
+  const hiddenHanzis = new Set(words.filter((w) => w.hidden && w.hanzi.trim()).map((w) => w.hanzi.trim()));
   const sentencesById = new Map(sentences.map((s) => [s.id, s]));
   const cards: StudyCard[] = [];
 
@@ -91,11 +93,18 @@ export function resolveCardsFromKeys(
     const { kind, id } = parseCardKey(key);
     if (kind === 'word') {
       const w = wordsById.get(id);
-      if (w) cards.push({ cardKey: key, kind: 'word', wordId: w.id, word: w });
+      if (w && !w.hidden && !hiddenHanzis.has(w.hanzi.trim())) {
+        cards.push({ cardKey: key, kind: 'word', wordId: w.id, word: w });
+      }
     } else {
       const s = sentencesById.get(id);
-      const w = s ? wordsById.get(s.wordId) : undefined;
-      if (s && w) cards.push({ cardKey: key, kind: 'sentence', wordId: w.id, word: w, sentence: s });
+      if (!s) continue;
+      const linked = sentenceWordIds(s);
+      if (hiddenWordIds.has(s.wordId) || linked.some((wid) => hiddenWordIds.has(wid))) continue;
+      const w = wordsById.get(s.wordId) ?? linked.map((wid) => wordsById.get(wid)).find((x) => x && !x.hidden);
+      if (w && !w.hidden && !hiddenHanzis.has(w.hanzi.trim())) {
+        cards.push({ cardKey: key, kind: 'sentence', wordId: w.id, word: w, sentence: s });
+      }
     }
   }
   return cards;

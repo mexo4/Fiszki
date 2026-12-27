@@ -2,7 +2,7 @@ import type { FiszkiDB } from './database';
 import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
 import { cleanEnglishMeaning, countChineseChars, loadHskDict, lookupWordSync } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
-import { stripTones } from '../model/search';
+import { stripDuplicatedPinyin } from '../model/search';
 import { newId } from '../model/id';
 
 /**
@@ -373,25 +373,15 @@ export async function autoLinkSentencesToWords(
       await db.sentences.bulkAdd(newSentences);
     }
 
-    // Krok 2: napraw puste, „pinyinowe” (当作 → dàng zuò) oraz prefiksowe (真 → zhēn - really) znaczenia.
+    // Krok 2: napraw puste, „pinyinowe” (当作 → dàng zuò) oraz prefiksowe (爱 → ài - to love) znaczenia.
     const wordsToUpdate: Word[] = [];
     for (const w of remainingWords) {
-      let nextMeaning = w.meaningPl;
+      let nextMeaning = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
       let nextHsk = w.hskLevel;
       let nextTopics = w.topics;
-      let changed = false;
+      let changed = nextMeaning !== w.meaningPl;
 
-      // Usuń zdublowany prefiks pinyinu z początku znaczenia (np. „zhēn - really” → „really”).
-      if (nextMeaning && w.pinyin) {
-        const dashSplit = nextMeaning.match(/^([^\-\–—]{1,40}?)\s*[\-\–—]\s*(.+)$/);
-        if (dashSplit && stripTones(dashSplit[1]) === stripTones(w.pinyin)) {
-          nextMeaning = dashSplit[2].trim();
-          changed = true;
-        }
-      }
-
-      const meaningIsPinyin = Boolean(nextMeaning && w.pinyin && stripTones(nextMeaning) === stripTones(w.pinyin));
-      if (!nextMeaning || meaningIsPinyin) {
+      if (!nextMeaning) {
         const hit = lookupWordSync(w.hanzi);
         if (hit.meaningsEn.length > 0) {
           const filledMeaning = hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
@@ -483,6 +473,42 @@ export function missingSentenceFields(s: Sentence): string[] {
   if (!s.pinyin) missing.push('pinyin');
   if (!s.translationPl) missing.push('tłumaczenie');
   return missing;
+}
+
+/** Ciche automatyczne czyszczenie zdublowanego pinyinu w istniejących fiszkach przy starcie aplikacji. */
+export async function silentCleanWordMeanings(db: FiszkiDB): Promise<number> {
+  await loadHskDict().catch(() => {});
+  return db.transaction('rw', [db.words, db.sentences], async () => {
+    const [words, sentences] = await Promise.all([db.words.toArray(), db.sentences.toArray()]);
+    const now = Date.now();
+    const wordsToSave: Word[] = [];
+    for (const w of words) {
+      let cleaned = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
+      let nextHsk = w.hskLevel;
+      let nextTopics = w.topics;
+      if (!cleaned) {
+        const hit = lookupWordSync(w.hanzi);
+        if (hit.meaningsEn.length > 0) {
+          cleaned = hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
+          nextHsk = nextHsk ?? hit.hskLevel;
+          nextTopics = nextTopics.length > 0 ? nextTopics : detectTopics(w.hanzi, hit.meaningsEn.slice(0, 2));
+        }
+      }
+      if (cleaned && cleaned !== w.meaningPl) {
+        wordsToSave.push({ ...w, meaningPl: cleaned, hskLevel: nextHsk, topics: nextTopics, updatedAt: now });
+      }
+    }
+    const sentsToSave: Sentence[] = [];
+    for (const s of sentences) {
+      const cleaned = stripDuplicatedPinyin(s.pinyin, s.translationPl);
+      if (cleaned && cleaned !== s.translationPl) {
+        sentsToSave.push({ ...s, translationPl: cleaned, updatedAt: now });
+      }
+    }
+    if (wordsToSave.length > 0) await db.words.bulkPut(wordsToSave);
+    if (sentsToSave.length > 0) await db.sentences.bulkPut(sentsToSave);
+    return wordsToSave.length + sentsToSave.length;
+  });
 }
 
 /** Czy w słowie brakuje danych do uzupełnienia? */

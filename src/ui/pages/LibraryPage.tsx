@@ -17,7 +17,7 @@ import {
   unhideNextWords,
   type HideDirection,
 } from '../../db/library';
-import { sentenceMatches, wordMatches } from '../../model/search';
+import { sentenceMatches, stripDuplicatedPinyin, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
 import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type CardKey, type Mastery, type Progress } from '../../model/types';
 import { MissingBadges } from '../components/MissingBadges';
@@ -606,7 +606,7 @@ export function LibraryPage() {
                 <Link to={`/slowo/${w.id}`} className="list-item grow">
                   <span className="hanzi-sm" lang="zh-CN">{w.hanzi}</span>
                   <span className="grow">
-                    <span className="pinyin">{w.pinyin}</span> {w.meaningPl}
+                    <span className="pinyin">{w.pinyin}</span> {stripDuplicatedPinyin(w.pinyin, w.meaningPl)}
                     {libraryFilter === 'all' && libName && <span className="badge ml">{libName}</span>}
                     {w.hidden && <span className="badge warn ml">ukryte</span>}
                     {w.topics.map((t) => <span key={t} className="badge ml">{t}</span>)}

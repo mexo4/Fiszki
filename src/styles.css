@@ -59,7 +59,7 @@ body.in-study-session .container {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-top: calc(max(env(safe-area-inset-top, 0px), 16px) + 0.55rem);
+  padding-top: calc(max(env(safe-area-inset-top, 0px), 16px) + 1.55rem);
   padding-right: calc(env(safe-area-inset-right, 0px) + 1rem);
   padding-bottom: calc(max(env(safe-area-inset-bottom, 0px), 12px) + 0.85rem);
   padding-left: calc(env(safe-area-inset-left, 0px) + 1rem);
@@ -68,7 +68,7 @@ body.in-study-session .container {
 .topbar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
   gap: 0.45rem 0.75rem;
-  padding-top: calc(max(env(safe-area-inset-top, 0px), 16px) + 0.5rem);
+  padding-top: calc(max(env(safe-area-inset-top, 0px), 16px) + 1.55rem);
   padding-right: calc(env(safe-area-inset-right, 0px) + 1rem);
   padding-bottom: 0.7rem;
   padding-left: calc(env(safe-area-inset-left, 0px) + 1rem);
@@ -344,13 +344,17 @@ body.in-study-session .container {
   margin: 0 -1rem;
 }
 .q-pill {
-  min-width: 50px;
+  min-width: 52px;
   padding: 0.28rem 0.9rem;
   font-weight: 700;
   font-size: 0.96rem;
   border: 1.5px solid;
   text-align: center;
-  transition: transform 0.2s var(--ease-spring), box-shadow 0.2s ease;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.18s var(--ease-spring);
 }
 .q-pill.orange {
   border-color: var(--orange-border);
@@ -368,9 +372,25 @@ body.in-study-session .container {
   border-radius: 999px 0 0 999px;
   padding-right: 0.85rem;
 }
-.q-pill.pill-glow {
-  transform: scale(1.16);
-  box-shadow: 0 0 18px currentColor;
+.q-pill.orange.plus-one {
+  background: #ff9347;
+  border-color: #ff9347;
+  color: #0a092d;
+  font-weight: 800;
+}
+.q-pill.green.plus-one {
+  background: #7fe7bc;
+  border-color: #7fe7bc;
+  color: #0a092d;
+  font-weight: 800;
+}
+.pill-num {
+  display: inline-block;
+  animation: countRollUp 0.24s var(--ease-spring) both;
+}
+.pill-plus {
+  display: inline-block;
+  animation: plusPop 0.16s var(--ease-spring) both;
 }
 .q-round-pill {
   font-size: 0.78rem;
@@ -396,54 +416,75 @@ body.in-study-session .container {
   animation: slideDown 0.2s var(--ease-spring) both;
 }
 
-/* Kontener gestu przesuwania (swipe w lewo = Nie umiem, w prawo = Umiem) */
-.q-swipe-wrap {
+/* Stos kart i animacja przesuwania 1:1 jak na filmie z Quizleta */
+.q-deck-stack {
   position: relative;
   flex: 1;
   min-height: 240px;
   width: 100%;
   display: flex;
   padding: 0 0.25rem;
+}
+.q-under-card {
+  position: absolute;
+  inset: 0 0.25rem;
+  background: #1e233c;
+  border: 1px solid #32395b;
+  border-radius: 24px;
+  pointer-events: none;
+  z-index: 0;
+  will-change: transform;
+}
+.q-swipe-wrap {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-height: 240px;
+  width: 100%;
+  display: flex;
   touch-action: pan-y;
   will-change: transform;
 }
 .q-swipe-wrap.fly-left {
-  transform: translate3d(-125vw, -18px, 0) rotate(-18deg) !important;
+  transform: translate3d(-120vw, 14px, 0) rotate(-14deg) !important;
   opacity: 0;
   transition: transform 0.24s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.22s ease !important;
   pointer-events: none;
 }
 .q-swipe-wrap.fly-right {
-  transform: translate3d(125vw, -18px, 0) rotate(18deg) !important;
+  transform: translate3d(120vw, 14px, 0) rotate(14deg) !important;
   opacity: 0;
   transition: transform 0.24s cubic-bezier(0.32, 0, 0.67, 0), opacity 0.22s ease !important;
   pointer-events: none;
 }
 
-.swipe-stamp {
+/* Pełnoekranowa półprzezroczysta nakładka na kartę („Nadal się uczę” / „Umiem”) jak na filmie z Quizleta */
+.q-swipe-overlay {
   position: absolute;
-  top: 1.1rem;
-  left: 50%;
-  transform: translateX(-50%);
+  inset: 0;
   z-index: 6;
+  transform: translate3d(0, 0, 4px);
+  border-radius: 24px;
   pointer-events: none;
-  padding: 0.3rem 1rem;
-  border-radius: 999px;
-  font-weight: 800;
-  font-size: 0.88rem;
-  letter-spacing: 0.08em;
-  border: 2px solid;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 1.5rem;
+  background: rgba(25, 29, 51, 0.86);
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  opacity: 0;
+  will-change: opacity;
 }
-.swipe-stamp.green {
-  background: var(--green-bg);
-  border-color: var(--green);
-  color: var(--green);
+.q-swipe-overlay.left {
+  border: 2.2px solid #ff9347;
+  color: #ff9347;
 }
-.swipe-stamp.orange {
-  background: var(--orange-bg);
-  border-color: var(--orange);
-  color: var(--orange);
+.q-swipe-overlay.right {
+  border: 2.2px solid #7fe7bc;
+  color: #7fe7bc;
 }
 
 .q-card {
@@ -776,7 +817,7 @@ main > section {
   display: flex;
 }
 .q-scene.card-enter {
-  animation: cardEnter 0.32s var(--ease-spring) both;
+  animation: cardReveal 0.2s var(--ease-spring) both;
 }
 .flip-inner {
   position: relative;
@@ -784,7 +825,7 @@ main > section {
   height: 100%;
   display: grid;
   transform-style: preserve-3d;
-  transition: transform 0.52s var(--ease-spring);
+  transition: transform 0.38s cubic-bezier(0.2, 0.88, 0.32, 1);
 }
 .is-flipped > .flip-inner {
   transform: rotateY(180deg);
@@ -810,6 +851,18 @@ main > section {
 @keyframes cardEnter {
   from { opacity: 0; transform: translateX(26px) scale(0.97); }
   to { opacity: 1; transform: translateX(0) scale(1); }
+}
+@keyframes cardReveal {
+  from { opacity: 0.78; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes countRollUp {
+  from { opacity: 0; transform: translateY(60%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes plusPop {
+  from { opacity: 0.6; transform: scale(0.86); }
+  to { opacity: 1; transform: scale(1); }
 }
 @keyframes pillPop {
   0% { transform: scale(1); }

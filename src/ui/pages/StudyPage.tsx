@@ -13,7 +13,9 @@ import {
   saveActiveSession,
   type SavedStudySession,
 } from '../../session/activeSession';
+import { cleanEnglishMeaning, lookupWordSync } from '../../autofill/dict';
 import { newId } from '../../model/id';
+import { stripDuplicatedPinyin } from '../../model/search';
 import { loadSettings, saveSettings, type AppSettings } from '../../model/settings';
 import { wordLibraryId, type CardKey, type Progress, type ReviewResult } from '../../model/types';
 import { SpeakButton } from '../components/SpeakButton';
@@ -38,7 +40,8 @@ export function StudyPage() {
   const preset = params.get('preset'); // np. newest, sprint, unmastered, struggling, chunk, mastered
   const resumeRequested = params.get('wznow') === '1';
   const initialBibParam = params.get('bib');
-  const didAutoAction = useRef(false);
+  const queryKey = params.toString();
+  const handledQueryKey = useRef<string | null>(null);
 
   const [phase, setPhase] = useState<Phase>('config');
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -82,15 +85,16 @@ export function StudyPage() {
   const [savedSession, setSavedSession] = useState<SavedStudySession | null>(() => loadActiveSession());
 
   // Toast po szybkim ukryciu słowa w trakcie sesji (z możliwością cofnięcia)
-  const [hideToast, setHideToast] = useState<{ wordId: string; hanzi: string } | null>(null);
+  const [hideToast, setHideToast] = useState<{ wordIds: string[]; hanzi: string } | null>(null);
   const hideToastTimer = useRef<number | null>(null);
 
   // Automatyczne odtwarzanie sesji (przycisk ▶ / ⏸ w prawym dolnym rogu jak w Quizlet)
   const [autoAdvance, setAutoAdvance] = useState(false);
   const autoAdvanceTimer = useRef<number | null>(null);
 
-  // Gest przesuwania (swipe w lewo = Nie umiem, w prawo = Umiem)
-  const [dragX, setDragX] = useState(0);
+  // Gest przesuwania 2D jak na nagraniu z Quizleta (lewo = Nadal się uczę, prawo = Umiem)
+  const [drag, setDrag] = useState({ x: 0, y: 0 });
+  const dragX = drag.x;
   const [isDragging, setIsDragging] = useState(false);
   const [flyOut, setFlyOut] = useState<'left' | 'right' | null>(null);
   const swipeTimer = useRef<number | null>(null);
@@ -209,7 +213,7 @@ export function StudyPage() {
     setQueue(cards);
     setIndex(0);
     setFlipped(false);
-    setDragX(0);
+    setDrag({ x: 0, y: 0 });
     setIsDragging(false);
     setFlyOut(null);
     setRoundAnswers([]);
@@ -298,15 +302,17 @@ export function StudyPage() {
 
   // Obsługa bezpośredniego startu z zakładki Tryby (?preset=...) oraz ?start=... / ?wznow=1
   useEffect(() => {
-    if (!library || didAutoAction.current) return;
+    if (!library) return;
+    if (!resumeRequested && !preset && !autoStartMode) return;
+    if (handledQueryKey.current === queryKey) return;
     if (resumeRequested) {
-      didAutoAction.current = true;
+      handledQueryKey.current = queryKey;
       const snap = loadActiveSession();
       if (snap) resumeSavedSession(snap);
       return;
     }
     if (preset) {
-      didAutoAction.current = true;
+      handledQueryKey.current = queryKey;
       const presetMode = (params.get('mode') as StudyMode | null) ?? 'both';
       const bib = params.get('bib');
       const libIds = bib && bib !== 'all' ? [bib] : undefined;
@@ -363,12 +369,12 @@ export function StudyPage() {
       return;
     }
     if (autoStartMode) {
-      didAutoAction.current = true;
+      handledQueryKey.current = queryKey;
       if (library.words.length > 0) {
         startSession(autoStartMode);
       }
     }
-  }, [library, resumeRequested, preset, autoStartMode, params, resumeSavedSession, startSession, beginQueue]);
+  }, [library, queryKey, resumeRequested, preset, autoStartMode, params, resumeSavedSession, startSession, beginQueue]);
 
   useEffect(() => {
     document.body.classList.toggle('in-study-session', phase === 'session');
@@ -584,29 +590,33 @@ export function StudyPage() {
     persistSessionSnapshot, sessionId, round, initialQueue, queue, roundBanner, shuffle, autoRelapse,
   ]);
 
-  /** Natychmiast ukrywa bieżące słowo w bazie (trafia do Ukrytych) i usuwa je z bieżącej kolejki. */
+  /** Natychmiast ukrywa bieżące słowo (oraz jego ewentualne duplikaty w innej bibliotece) i usuwa je z kolejki. */
   const handleHideCurrentWord = useCallback(async () => {
     if (!currentCard) return;
     unlockSpeech();
     setAutoAdvance(false);
     stopSpeech();
-    const targetWordId = currentCard.wordId;
-    const targetHanzi = currentCard.word.hanzi;
-    await setWordsHidden(db, [targetWordId], true);
+    const targetHanzi = currentCard.word.hanzi.trim();
+    const matchingWordIds = (library?.words ?? [])
+      .filter((w) => w.id === currentCard.wordId || (targetHanzi && w.hanzi.trim() === targetHanzi))
+      .map((w) => w.id);
+    const idsToHide = matchingWordIds.length > 0 ? [...new Set(matchingWordIds)] : [currentCard.wordId];
+    const hiddenIdSet = new Set(idsToHide);
 
-    // Usuń ukryte słowo (i pozostałe jego karty w kolejce od bieżącej pozycji)
+    await setWordsHidden(db, idsToHide, true);
+
     const before = queue.slice(0, index);
-    const after = queue.slice(index + 1).filter((c) => c.wordId !== targetWordId);
+    const after = queue.slice(index + 1).filter((c) => !hiddenIdSet.has(c.wordId) && c.word.hanzi.trim() !== targetHanzi);
     const nextQueue = [...before, ...after];
-    const nextInitial = initialQueue.filter((c) => c.wordId !== targetWordId);
+    const nextInitial = initialQueue.filter((c) => !hiddenIdSet.has(c.wordId) && c.word.hanzi.trim() !== targetHanzi);
 
-    setHideToast({ wordId: targetWordId, hanzi: targetHanzi });
+    setHideToast({ wordIds: idsToHide, hanzi: currentCard.word.hanzi });
     if (hideToastTimer.current) window.clearTimeout(hideToastTimer.current);
     hideToastTimer.current = window.setTimeout(() => setHideToast(null), 4000);
 
     if (nextQueue.length === 0 || index >= nextQueue.length) {
       const unknownFromThisRound = roundAnswers
-        .filter((a) => a.result === 'unknown' && a.card.wordId !== targetWordId)
+        .filter((a) => a.result === 'unknown' && !hiddenIdSet.has(a.card.wordId))
         .map((a) => a.card);
       if (autoRelapse && unknownFromThisRound.length > 0) {
         startRelapseRound(unknownFromThisRound, round + 1, {
@@ -634,7 +644,7 @@ export function StudyPage() {
       initialQueue: nextInitial,
       queue: nextQueue,
       masteredKeys,
-      roundUnknownKeys: roundAnswers.filter((a) => a.result === 'unknown' && a.card.wordId !== targetWordId).map((a) => a.card.cardKey),
+      roundUnknownKeys: roundAnswers.filter((a) => a.result === 'unknown' && !hiddenIdSet.has(a.card.wordId)).map((a) => a.card.cardKey),
       unknownOverallKeys: [...unknownCardsOverall.keys()],
       allAnswersCount,
       roundBanner,
@@ -642,14 +652,14 @@ export function StudyPage() {
       autoRelapse,
     });
   }, [
-    currentCard, queue, index, initialQueue, roundAnswers, autoRelapse,
+    currentCard, library?.words, queue, index, initialQueue, roundAnswers, autoRelapse,
     startRelapseRound, round, masteredKeys, unknownCardsOverall, allAnswersCount,
     persistSessionSnapshot, sessionId, roundBanner, shuffle,
   ]);
 
   const handleUndoHide = useCallback(async () => {
     if (!hideToast) return;
-    await setWordsHidden(db, [hideToast.wordId], false);
+    await setWordsHidden(db, hideToast.wordIds, false);
     setHideToast(null);
   }, [hideToast]);
 
@@ -712,13 +722,13 @@ export function StudyPage() {
     unlockSpeech();
     setAutoAdvance(false);
     setIsDragging(false);
-    setDragX(0);
+    setDrag({ x: 0, y: 0 });
     setFlyOut(result === 'known' ? 'right' : 'left');
     if (swipeTimer.current) window.clearTimeout(swipeTimer.current);
     swipeTimer.current = window.setTimeout(() => {
       setFlyOut(null);
       void handleGrade(result);
-    }, 220);
+    }, 230);
   }, [flyOut, handleGrade]);
 
   useEffect(() => {
@@ -762,7 +772,7 @@ export function StudyPage() {
       }
     }
     if (p.isHorizontal) {
-      setDragX(dx);
+      setDrag({ x: dx, y: dy });
     }
   }
 
@@ -776,13 +786,13 @@ export function StudyPage() {
     if (p.isHorizontal) {
       const elapsed = Math.max(1, Date.now() - p.startTime);
       const velocity = Math.abs(dx) / elapsed;
-      if (dx >= 85 || (dx >= 45 && velocity > 0.45)) {
+      if (dx >= 78 || (dx >= 40 && velocity > 0.42)) {
         triggerAnimatedGrade('known');
-      } else if (dx <= -85 || (dx <= -45 && velocity > 0.45)) {
+      } else if (dx <= -78 || (dx <= -40 && velocity > 0.42)) {
         triggerAnimatedGrade('unknown');
       } else {
         setIsDragging(false);
-        setDragX(0);
+        setDrag({ x: 0, y: 0 });
       }
     } else if (Math.hypot(dx, dy) < 10) {
       setFlipped((f) => !f);
@@ -1073,21 +1083,27 @@ export function StudyPage() {
 
         <div className="q-pills">
           <span
-            key={`u-${unknownPillCount}`}
-            className={`q-pill orange pill-pop ${dragX < -24 || flyOut === 'left' ? 'pill-glow' : ''}`}
-            title="Nie umiem w tej rundzie"
+            className={`q-pill orange ${dragX < -22 || flyOut === 'left' ? 'plus-one' : ''}`}
+            title="Nadal się uczę w tej rundzie"
           >
-            {unknownPillCount}
+            {dragX < -22 || flyOut === 'left' ? (
+              <span className="pill-plus">+1</span>
+            ) : (
+              <span key={`u-${unknownPillCount}`} className="pill-num">{unknownPillCount}</span>
+            )}
           </span>
           {roundBanner && (
             <span className="q-round-pill" role="status">{roundBanner}</span>
           )}
           <span
-            key={`k-${knownPillCount}`}
-            className={`q-pill green pill-pop ${dragX > 24 || flyOut === 'right' ? 'pill-glow' : ''}`}
+            className={`q-pill green ${dragX > 22 || flyOut === 'right' ? 'plus-one' : ''}`}
             title="Umiem w tej sesji"
           >
-            {knownPillCount}
+            {dragX > 22 || flyOut === 'right' ? (
+              <span className="pill-plus">+1</span>
+            ) : (
+              <span key={`k-${knownPillCount}`} className="pill-num">{knownPillCount}</span>
+            )}
           </span>
         </div>
 
@@ -1100,93 +1116,127 @@ export function StudyPage() {
           </div>
         )}
 
-        <div
-          key={`${round}-${index}-${currentCard.cardKey}`}
-          className={`q-swipe-wrap ${flyOut ? `fly-${flyOut}` : ''}`}
-          style={
-            flyOut
-              ? undefined
-              : {
-                  transform: `translate3d(${dragX}px, 0, 0) rotate(${dragX * 0.045}deg)`,
-                  transition: isDragging ? 'none' : 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)',
+        {(() => {
+          const leftProgress = flyOut === 'left' ? 1 : dragX < -4 ? Math.min(1, Math.abs(dragX) / 88) : 0;
+          const rightProgress = flyOut === 'right' ? 1 : dragX > 4 ? Math.min(1, dragX / 88) : 0;
+          const underScale = 0.978 + 0.022 * Math.max(leftProgress, rightProgress);
+          const cleanedWordMeaning = (() => {
+            const stripped = stripDuplicatedPinyin(currentCard.word.pinyin, currentCard.word.meaningPl);
+            if (stripped) return stripped;
+            const hit = lookupWordSync(currentCard.word.hanzi);
+            return hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
+          })();
+          const cleanedSentTranslation = isSentence
+            ? stripDuplicatedPinyin(currentCard.sentence!.pinyin, currentCard.sentence!.translationPl)
+            : '';
+
+          return (
+            <div className="q-deck-stack">
+              {index + 1 < queue.length && (
+                <div
+                  className="q-under-card"
+                  aria-hidden="true"
+                  style={{
+                    transform: `scale(${underScale.toFixed(4)})`,
+                    transition: isDragging ? 'none' : 'transform 0.3s cubic-bezier(0.2, 0.9, 0.3, 1)',
+                  }}
+                />
+              )}
+
+              <div
+                key={`${round}-${index}-${currentCard.cardKey}`}
+                className={`q-swipe-wrap ${flyOut ? `fly-${flyOut}` : ''}`}
+                style={
+                  flyOut
+                    ? undefined
+                    : {
+                        transform: `translate3d(${drag.x}px, ${drag.y * 0.42}px, 0) rotate(${drag.x * 0.036}deg)`,
+                        transition: isDragging ? 'none' : 'transform 0.38s cubic-bezier(0.2, 0.9, 0.28, 1)',
+                      }
                 }
-          }
-          onPointerDown={onCardPointerDown}
-          onPointerMove={onCardPointerMove}
-          onPointerUp={onCardPointerEnd}
-          onPointerCancel={onCardPointerEnd}
-        >
-          {(dragX > 16 || flyOut === 'right') && (
-            <div
-              className="swipe-stamp green"
-              style={{ opacity: flyOut === 'right' ? 1 : Math.min(1, dragX / 95) }}
-            >
-              UMIEM
-            </div>
-          )}
-          {(dragX < -16 || flyOut === 'left') && (
-            <div
-              className="swipe-stamp orange"
-              style={{ opacity: flyOut === 'left' ? 1 : Math.min(1, -dragX / 95) }}
-            >
-              NIE UMIEM
-            </div>
-          )}
-
-          <div
-            className={`q-scene card-enter ${flipped ? 'is-flipped' : ''} ${dragX > 20 || flyOut === 'right' ? 'swipe-right' : ''} ${dragX < -20 || flyOut === 'left' ? 'swipe-left' : ''}`}
-            role="button"
-            tabIndex={0}
-            aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
-          >
-            <div className="flip-inner">
-              {/* PRZÓD KARTY: czysty styl Quizleta — wyłącznie chińskie znaki + górne ikony */}
-              <div className="q-card flip-face flip-front">
-                {cardTopTools}
-                <div className="q-card-center">
-                  <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
-                    {textToSpeak}
-                  </div>
+                onPointerDown={onCardPointerDown}
+                onPointerMove={onCardPointerMove}
+                onPointerUp={onCardPointerEnd}
+                onPointerCancel={onCardPointerEnd}
+              >
+                <div
+                  className="q-swipe-overlay left"
+                  aria-hidden={leftProgress === 0}
+                  style={{
+                    opacity: leftProgress,
+                    transition: isDragging ? 'none' : 'opacity 0.26s ease',
+                  }}
+                >
+                  <span>Nadal się uczę</span>
                 </div>
-              </div>
+                <div
+                  className="q-swipe-overlay right"
+                  aria-hidden={rightProgress === 0}
+                  style={{
+                    opacity: rightProgress,
+                    transition: isDragging ? 'none' : 'opacity 0.26s ease',
+                  }}
+                >
+                  <span>Umiem</span>
+                </div>
 
-              {/* TYŁ KARTY: bez hanzi, czysty układ Quizleta */}
-              <div className="q-card flip-face flip-back">
-                {cardTopTools}
-                <div className="q-card-center">
-                  <div className="q-back-only">
-                    {isSentence ? (
-                      <>
-                        <div className="q-back-text">
-                          <span className="q-back-pinyin">{currentCard.sentence!.pinyin || '—'}</span>
-                          {' '}
-                          <span className="q-back-meaning">{currentCard.sentence!.translationPl || 'brak tłumaczenia'}</span>
+                <div
+                  className={`q-scene card-enter ${flipped ? 'is-flipped' : ''}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setFlipped((f) => !f); } }}
+                >
+                  <div className="flip-inner">
+                    {/* PRZÓD KARTY: czysty styl Quizleta — wyłącznie chińskie znaki + górne ikony */}
+                    <div className="q-card flip-face flip-front">
+                      {cardTopTools}
+                      <div className="q-card-center">
+                        <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
+                          {textToSpeak}
                         </div>
-                        {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
-                      </>
-                    ) : (
-                      <>
-                        <div className="q-back-text">
-                          <span className="q-back-pinyin">{currentCard.word.pinyin || '—'}</span>
-                          {' '}
-                          <span className="q-back-meaning">{currentCard.word.meaningPl || 'brak znaczenia'}</span>
-                          {currentCard.word.extraMeanings && (
+                      </div>
+                    </div>
+
+                    {/* TYŁ KARTY: bez hanzi i bez zdublowanego pinyinu */}
+                    <div className="q-card flip-face flip-back">
+                      {cardTopTools}
+                      <div className="q-card-center">
+                        <div className="q-back-only">
+                          {isSentence ? (
                             <>
-                              <span className="q-diamond" aria-hidden="true"> ♦ </span>
-                              <span className="q-back-meaning">{currentCard.word.extraMeanings.replace(/;\s*/g, ' ♦ ')}</span>
+                              <div className="q-back-text">
+                                <span className="q-back-pinyin">{currentCard.sentence!.pinyin || '—'}</span>
+                                {' '}
+                                <span className="q-back-meaning">{cleanedSentTranslation || 'brak tłumaczenia'}</span>
+                              </div>
+                              {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
+                            </>
+                          ) : (
+                            <>
+                              <div className="q-back-text">
+                                <span className="q-back-pinyin">{currentCard.word.pinyin || '—'}</span>
+                                {' '}
+                                <span className="q-back-meaning">{cleanedWordMeaning || 'brak znaczenia'}</span>
+                                {currentCard.word.extraMeanings && (
+                                  <>
+                                    <span className="q-diamond" aria-hidden="true"> ♦ </span>
+                                    <span className="q-back-meaning">{currentCard.word.extraMeanings.replace(/;\s*/g, ' ♦ ')}</span>
+                                  </>
+                                )}
+                              </div>
+                              {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
                             </>
                           )}
                         </div>
-                        {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
-                      </>
-                    )}
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
-          </div>
-        </div>
+          );
+        })()}
 
         {/* DOLNY PASEK: dokładny układ Quizleta (Cofnij po lewej, Play ▶ po prawej; opcjonalnie przyciski pośrodku) */}
         <div className="q-bottom">

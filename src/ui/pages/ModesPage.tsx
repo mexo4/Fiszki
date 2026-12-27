@@ -39,15 +39,26 @@ export function ModesPage() {
 
   const stats = useMemo(() => {
     if (!data) return null;
+    const hiddenWordIds = new Set<string>();
+    const hiddenHanzis = new Set<string>();
+    for (const w of data.words) {
+      if (w.hidden) {
+        hiddenWordIds.add(w.id);
+        if (w.hanzi.trim()) hiddenHanzis.add(w.hanzi.trim());
+      }
+    }
+
     const scopedWords = data.words.filter((w) => {
-      if (w.hidden) return false;
+      if (w.hidden || hiddenHanzis.has(w.hanzi.trim())) return false;
       if (selectedLibId !== 'all' && wordLibraryId(w) !== selectedLibId) return false;
       return true;
     });
     const wordIdSet = new Set(scopedWords.map((w) => w.id));
-    const scopedSentences = data.sentences.filter((s) =>
-      sentenceWordIds(s).some((wid) => wordIdSet.has(wid)),
-    );
+    const scopedSentences = data.sentences.filter((s) => {
+      const linked = sentenceWordIds(s);
+      if (hiddenWordIds.has(s.wordId) || linked.some((wid) => hiddenWordIds.has(wid))) return false;
+      return linked.some((wid) => wordIdSet.has(wid));
+    });
 
     const cardKeys: Array<{ key: ReturnType<typeof wordKey> | ReturnType<typeof sentenceKey>; wordId: string }> = [];
     if (cardMode !== 'sentences') {
@@ -163,10 +174,12 @@ export function ModesPage() {
             className={`chip-btn ${selectedLibId === 'all' ? 'active' : ''}`}
             onClick={() => setSelectedLibId('all')}
           >
-            Wszystkie ({data.words.filter((w) => !w.hidden).length})
+            Wszystkie ({data.words.filter((w) => !w.hidden && !data.words.some((h) => h.hidden && h.hanzi.trim() === w.hanzi.trim())).length})
           </button>
           {data.libraries.map((lib) => {
-            const cnt = data.words.filter((w) => !w.hidden && wordLibraryId(w) === lib.id).length;
+            const cnt = data.words.filter(
+              (w) => !w.hidden && wordLibraryId(w) === lib.id && !data.words.some((h) => h.hidden && h.hanzi.trim() === w.hanzi.trim()),
+            ).length;
             return (
               <button
                 key={lib.id}

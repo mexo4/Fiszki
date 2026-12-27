@@ -9,6 +9,7 @@ import {
 import { addWordsToDeck, decksOfWord, removeWordFromDeck } from '../../db/decks';
 import { setDifficult } from '../../db/progress';
 import { attempts, MASTERY_LABELS, masteryOf } from '../../model/mastery';
+import { stripDuplicatedPinyin } from '../../model/search';
 import { sentenceKey, wordKey, type CardKey, type Progress } from '../../model/types';
 import { MissingBadges } from '../components/MissingBadges';
 import { SentenceForm } from '../components/SentenceForm';
@@ -96,7 +97,7 @@ export function WordDetailPage() {
           <span className="hanzi-lg" lang="zh-CN">{word.hanzi}</span>
           <div className="grow">
             <div className="pinyin big">{word.pinyin || <em className="muted">brak pinyinu</em>}</div>
-            <div>{word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
+            <div>{stripDuplicatedPinyin(word.pinyin, word.meaningPl) || <em className="muted">brak znaczenia</em>}</div>
             {word.extraMeanings && <div className="muted">{word.extraMeanings}</div>}
           </div>
           <SpeakButton text={word.hanzi} label="Słowo" title="Odtwórz wymowę słowa" />

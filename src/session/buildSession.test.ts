@@ -88,17 +88,23 @@ describe('buildSessionCards', () => {
     expect(limited).toHaveLength(2);
   });
 
-  it('pomija ukryte słowa i ich zdania domyślnie, a uwzględnia przy includeHidden=true', () => {
+  it('pomija ukryte słowa, ich duplikaty w drugiej bibliotece oraz zdania zawierające ukryte słowa', () => {
     const wordsWithHidden = [
-      makeWord('w1', '国', 1),
-      { ...makeWord('w2', '上', 1), hidden: true },
+      { ...makeWord('w1', '国', 1), libraryId: 'private' },
+      { ...makeWord('w2', '上', 1), libraryId: 'private', hidden: true },
+      { ...makeWord('w2_dup', '上', 1), libraryId: 'anki', hidden: false }, // duplikat ukrytego słowa w 2. bibliotece!
     ];
-    const sents = [makeSentence('s1', 'w1', '中国。'), makeSentence('s2', 'w2', '上面。')];
-    const activeOnly = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'all' } });
-    expect(activeOnly.map((c) => c.wordId)).toEqual(['w1', 'w1']);
+    // s2 należy głównie do ukrytego w2 („上”), ale ma też powiązanie z widocznym w1 („国”)!
+    const sents: Sentence[] = [
+      makeSentence('s1', 'w1', '中国。'),
+      { ...makeSentence('s2', 'w2', '中国上面。'), wordIds: ['w2', 'w1'] },
+    ];
+    const activeOnly = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'newest', count: 100 } });
+    // Ani w2, ani w2_dup, ani s2 (zawierające ukryte „上”) nie mogą pojawić się w Trybach!
+    expect(activeOnly.map((c) => c.cardKey)).toEqual([wordKey('w1'), sentenceKey('s1')]);
 
     const withHidden = buildSessionCards({ words: wordsWithHidden, sentences: sents, progress: emptyProgress, mode: 'both', scope: { type: 'all' }, includeHidden: true });
-    expect(withHidden).toHaveLength(4);
+    expect(withHidden).toHaveLength(5);
   });
 
   it('filtruje po wybranych bibliotekach (Prywatna, Anki lub obie)', () => {
