@@ -1,9 +1,9 @@
 import type { FiszkiDB } from '../db/database';
 import { normalizeTopics } from '../db/library';
 import { addWordsToDeck, createDeck } from '../db/decks';
-import { cleanEnglishMeaning, countChineseChars, generatePinyin, hasChinese, lookupWordSync } from '../autofill/dict';
+import { countChineseChars, generatePinyin, hasChinese, lookupWordSync } from '../autofill/dict';
 import { detectTopics } from '../autofill/topics';
-import { stripTones } from '../model/search';
+import { stripDuplicatedPinyin } from '../model/search';
 import { newId } from '../model/id';
 import {
   ANKI_LIBRARY_ID,
@@ -141,44 +141,19 @@ function parseCombinedAnkiBack(raw: string): { pinyin: string; translation: stri
   return { pinyin: '', translation: body.trim(), linkedWord };
 }
 
-/** Rozpoznaje zapisy typu `zhēn - really` lub `dàng zuò` (sam pinyin zamiast znaczenia). */
+/**
+ * Czyści zdublowany pinyin ze znaczenia podczas importu (np. „zǒu -; walk” → „walk”, „clean (gānjìng)” → „clean”).
+ * NIE generuje automatycznych tłumaczeń ze słownika dla importowanych fiszek — użytkownik zachowuje własne tłumaczenia!
+ */
 function normalizeMeaningAndPinyin(
   hanzi: string,
   rawPinyin: string,
   rawMeaning: string,
 ): { pinyin: string; meaning: string } {
   const offline = lookupWordSync(hanzi);
-  let pinyin = rawPinyin.trim();
-  let meaning = rawMeaning.trim();
-
-  // Przypadek „zhēn - really” / „dǒng – to understand” w kolumnie znaczenia:
-  const dashSplit = meaning.match(/^([^\-\–—]{1,40}?)\s*[\-\–—]\s*(.+)$/);
-  if (dashSplit) {
-    const left = dashSplit[1].trim();
-    const right = dashSplit[2].trim();
-    const expected = stripTones(pinyin || offline.pinyin || generatePinyin(hanzi));
-    if (expected && stripTones(left) === expected) {
-      if (!pinyin) pinyin = left;
-      meaning = right;
-    }
-  }
-
-  // Przypadek, gdy kolumna znaczenia zawiera WYŁĄCZNIE sam pinyin (np. 当作 → „dàng zuò”):
-  const expectedPinyin = stripTones(pinyin || offline.pinyin || generatePinyin(hanzi));
-  if (meaning && expectedPinyin && stripTones(meaning) === expectedPinyin) {
-    if (!pinyin) pinyin = meaning;
-    meaning = '';
-  }
-
-  // Jeśli nadal brakuje znaczenia, uzupełnij ze słownika offline HSK (np. 当作 → „to treat as; to regard as”).
-  if (!meaning && offline.meaningsEn.length > 0) {
-    meaning = offline.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
-  }
-
-  return {
-    pinyin: pinyin || offline.pinyin || generatePinyin(hanzi),
-    meaning,
-  };
+  const pinyin = rawPinyin.trim() || offline.pinyin || generatePinyin(hanzi);
+  const meaning = stripDuplicatedPinyin(pinyin, rawMeaning.trim());
+  return { pinyin, meaning };
 }
 
 /**

@@ -37,15 +37,15 @@ export function stripDuplicatedPinyin(pinyin: string, rawMeaning: string): strin
   if (normPinyinCompare(m) === pNorm) return '';
 
   // 2. Prefiks w nawiasie: "(ne) how about...?" lub "[ài] to love"
-  const parenPre = m.match(/^[([]([^)\]]{1,40})[)\]]\s*[\-–—:]?\s*(.+)$/);
+  const parenPre = m.match(/^[([]([^)\]]{1,40})[)\]]\s*[\-–—:;·]*\s*(.+)$/);
   if (parenPre && normPinyinCompare(parenPre[1]) === pNorm) {
     return parenPre[2].trim();
   }
 
-  // 3. Prefiks z myślnikiem lub dwukropkiem: "ài - to love", "dǒng – to understand", "zhēn: really"
-  const dashPre = m.match(/^([^\-–—:]{1,45}?)\s*[\-–—:]\s*(.+)$/);
+  // 3. Prefiks z myślnikiem / dwukropkiem / średnikiem: "ài - to love", "zǒu -; walk, go on foot", "zhēn: really"
+  const dashPre = m.match(/^([^\-–—:;]{1,45}?)\s*[\-–—:;·]+\s*(.+)$/);
   if (dashPre && normPinyinCompare(dashPre[1]) === pNorm) {
-    return dashPre[2].trim();
+    return dashPre[2].replace(/^[\-–—:;·\s]+/, '').trim();
   }
 
   // 4. Prefiks ze znakiem tonu bez myślnika (np. "ài to love" lub "Wǒmen kāihuì. We're in a meeting.")
@@ -58,7 +58,7 @@ export function stripDuplicatedPinyin(pinyin: string, rawMeaning: string): strin
   for (let k = 1; k <= Math.min(4, wordTokens.length - 1); k++) {
     const candidate = wordTokens.slice(0, k).join(' ');
     if (hasTone(candidate) && normPinyinCompare(candidate) === pNorm) {
-      const rest = wordTokens.slice(k).join(' ').replace(/^[\-–—:]\s*/, '').trim();
+      const rest = wordTokens.slice(k).join(' ').replace(/^[\-–—:;·\s]+/, '').trim();
       if (rest) return rest;
     }
   }

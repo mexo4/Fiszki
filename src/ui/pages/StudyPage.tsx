@@ -13,7 +13,6 @@ import {
   saveActiveSession,
   type SavedStudySession,
 } from '../../session/activeSession';
-import { cleanEnglishMeaning, lookupWordSync } from '../../autofill/dict';
 import { newId } from '../../model/id';
 import { stripDuplicatedPinyin } from '../../model/search';
 import { loadSettings, saveSettings, type AppSettings } from '../../model/settings';
@@ -1120,15 +1119,18 @@ export function StudyPage() {
           const leftProgress = flyOut === 'left' ? 1 : dragX < -4 ? Math.min(1, Math.abs(dragX) / 88) : 0;
           const rightProgress = flyOut === 'right' ? 1 : dragX > 4 ? Math.min(1, dragX / 88) : 0;
           const underScale = 0.978 + 0.022 * Math.max(leftProgress, rightProgress);
-          const cleanedWordMeaning = (() => {
-            const stripped = stripDuplicatedPinyin(currentCard.word.pinyin, currentCard.word.meaningPl);
-            if (stripped) return stripped;
-            const hit = lookupWordSync(currentCard.word.hanzi);
-            return hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
-          })();
+          const cleanedWordMeaning = stripDuplicatedPinyin(currentCard.word.pinyin, currentCard.word.meaningPl);
           const cleanedSentTranslation = isSentence
             ? stripDuplicatedPinyin(currentCard.sentence!.pinyin, currentCard.sentence!.translationPl)
             : '';
+          const sentCharLen = isSentence ? textToSpeak.replace(/[\s，。！？；：、,.!?;:]/g, '').length : 0;
+          const frontTextClass = !isSentence
+            ? 'q-word'
+            : sentCharLen <= 6
+              ? 'q-sent q-sent-short'
+              : sentCharLen <= 12
+                ? 'q-sent q-sent-med'
+                : 'q-sent q-sent-long';
 
           return (
             <div className="q-deck-stack">
@@ -1192,7 +1194,7 @@ export function StudyPage() {
                     <div className="q-card flip-face flip-front">
                       {cardTopTools}
                       <div className="q-card-center">
-                        <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
+                        <div className={frontTextClass} lang="zh-CN">
                           {textToSpeak}
                         </div>
                       </div>
@@ -1206,18 +1208,32 @@ export function StudyPage() {
                           {isSentence ? (
                             <>
                               <div className="q-back-text">
-                                <span className="q-back-pinyin">{currentCard.sentence!.pinyin || '—'}</span>
-                                {' '}
-                                <span className="q-back-meaning">{cleanedSentTranslation || 'brak tłumaczenia'}</span>
+                                {currentCard.sentence!.pinyin && (
+                                  <span className="q-back-pinyin">{currentCard.sentence!.pinyin}</span>
+                                )}
+                                {currentCard.sentence!.pinyin && cleanedSentTranslation ? ' ' : ''}
+                                {cleanedSentTranslation && (
+                                  <span className="q-back-meaning">{cleanedSentTranslation}</span>
+                                )}
+                                {!currentCard.sentence!.pinyin && !cleanedSentTranslation && (
+                                  <span className="muted">brak tłumaczenia</span>
+                                )}
                               </div>
                               {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
                             </>
                           ) : (
                             <>
                               <div className="q-back-text">
-                                <span className="q-back-pinyin">{currentCard.word.pinyin || '—'}</span>
-                                {' '}
-                                <span className="q-back-meaning">{cleanedWordMeaning || 'brak znaczenia'}</span>
+                                {currentCard.word.pinyin && (
+                                  <span className="q-back-pinyin">{currentCard.word.pinyin}</span>
+                                )}
+                                {currentCard.word.pinyin && cleanedWordMeaning ? ' ' : ''}
+                                {cleanedWordMeaning && (
+                                  <span className="q-back-meaning">{cleanedWordMeaning}</span>
+                                )}
+                                {!currentCard.word.pinyin && !cleanedWordMeaning && (
+                                  <span className="muted">brak znaczenia</span>
+                                )}
                                 {currentCard.word.extraMeanings && (
                                   <>
                                     <span className="q-diamond" aria-hidden="true"> ♦ </span>

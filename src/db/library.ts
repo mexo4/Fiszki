@@ -1,7 +1,6 @@
 import type { FiszkiDB } from './database';
 import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
-import { cleanEnglishMeaning, countChineseChars, loadHskDict, lookupWordSync } from '../autofill/dict';
-import { detectTopics } from '../autofill/topics';
+import { countChineseChars } from '../autofill/dict';
 import { stripDuplicatedPinyin } from '../model/search';
 import { newId } from '../model/id';
 
@@ -315,7 +314,6 @@ export async function autoLinkSentencesToWords(
   db: FiszkiDB,
   maxPerWord = 2,
 ): Promise<{ linkedPairs: number; updatedSentences: number; convertedToSentences: number; fixedMeanings: number }> {
-  await loadHskDict().catch(() => {});
   return db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.deckItems], async () => {
     const [rawWords, rawSentences] = await Promise.all([
       db.words.orderBy('createdAt').toArray(),
@@ -373,33 +371,15 @@ export async function autoLinkSentencesToWords(
       await db.sentences.bulkAdd(newSentences);
     }
 
-    // Krok 2: napraw puste, „pinyinowe” (当作 → dàng zuò) oraz prefiksowe (爱 → ài - to love) znaczenia.
+    // Krok 2: usuń zdublowany pinyin ze znaczeń (np. „ài - to love” → „to love”, „zǒu -; walk” → „walk”).
+    // NIE dopisujemy automatycznych tłumaczeń ze słownika dla importowanych fiszek!
     const wordsToUpdate: Word[] = [];
     for (const w of remainingWords) {
-      let nextMeaning = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
-      let nextHsk = w.hskLevel;
-      let nextTopics = w.topics;
-      let changed = nextMeaning !== w.meaningPl;
-
-      if (!nextMeaning) {
-        const hit = lookupWordSync(w.hanzi);
-        if (hit.meaningsEn.length > 0) {
-          const filledMeaning = hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
-          if (filledMeaning) {
-            nextMeaning = filledMeaning;
-            nextHsk = nextHsk ?? hit.hskLevel;
-            nextTopics = nextTopics.length > 0 ? nextTopics : detectTopics(w.hanzi, hit.meaningsEn.slice(0, 2));
-            changed = true;
-          }
-        }
-      }
-
-      if (changed) {
+      const nextMeaning = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
+      if (nextMeaning !== w.meaningPl) {
         wordsToUpdate.push({
           ...w,
           meaningPl: nextMeaning,
-          hskLevel: nextHsk,
-          topics: nextTopics,
           updatedAt: now,
         });
         fixedMeanings++;
@@ -475,27 +455,16 @@ export function missingSentenceFields(s: Sentence): string[] {
   return missing;
 }
 
-/** Ciche automatyczne czyszczenie zdublowanego pinyinu w istniejących fiszkach przy starcie aplikacji. */
+/** Ciche czyszczenie zdublowanego pinyinu w istniejących fiszkach (bez generowania nowych tłumaczeń!). */
 export async function silentCleanWordMeanings(db: FiszkiDB): Promise<number> {
-  await loadHskDict().catch(() => {});
   return db.transaction('rw', [db.words, db.sentences], async () => {
     const [words, sentences] = await Promise.all([db.words.toArray(), db.sentences.toArray()]);
     const now = Date.now();
     const wordsToSave: Word[] = [];
     for (const w of words) {
-      let cleaned = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
-      let nextHsk = w.hskLevel;
-      let nextTopics = w.topics;
-      if (!cleaned) {
-        const hit = lookupWordSync(w.hanzi);
-        if (hit.meaningsEn.length > 0) {
-          cleaned = hit.meaningsEn.slice(0, 2).map(cleanEnglishMeaning).filter(Boolean).join('; ');
-          nextHsk = nextHsk ?? hit.hskLevel;
-          nextTopics = nextTopics.length > 0 ? nextTopics : detectTopics(w.hanzi, hit.meaningsEn.slice(0, 2));
-        }
-      }
-      if (cleaned && cleaned !== w.meaningPl) {
-        wordsToSave.push({ ...w, meaningPl: cleaned, hskLevel: nextHsk, topics: nextTopics, updatedAt: now });
+      const cleaned = stripDuplicatedPinyin(w.pinyin, w.meaningPl);
+      if (cleaned !== w.meaningPl) {
+        wordsToSave.push({ ...w, meaningPl: cleaned, updatedAt: now });
       }
     }
     const sentsToSave: Sentence[] = [];

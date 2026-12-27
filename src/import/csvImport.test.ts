@@ -124,12 +124,12 @@ describe('import CSV/TSV', () => {
       expect(preview.sentences[0].parentWordHanzis).toContain('当作');
       expect(preview.sentences[0].translationPl).toBe('She thinks of me as her best friend.');
 
-      // 当作 nie ma już pinyinu jako znaczenia — zostało uzupełnione ze słownika HSK!
+      // 当作 nie ma zdublowanego pinyinu ani automatycznie wstawionego tłumaczenia ze słownika (import zachowuje tylko dane z pliku):
       const dangzuo = preview.words.find((w) => w.hanzi === '当作')!;
-      expect(dangzuo.meaningPl).not.toBe('dàng zuò');
-      expect(dangzuo.meaningPl.length).toBeGreaterThan(3);
+      expect(dangzuo.pinyin).toBe('dàng zuò');
+      expect(dangzuo.meaningPl).toBe('');
 
-      // 真 i 懂 mają wyczyszczony prefiks pinyinu z pola znaczenia:
+      // 真 i 懂 mają wyczyszczony zdublowany prefiks pinyinu, zachowując własne tłumaczenie z pliku:
       expect(preview.words.find((w) => w.hanzi === '真')?.meaningPl).toBe('really');
       expect(preview.words.find((w) => w.hanzi === '懂')?.meaningPl).toBe('to understand');
     } finally {

@@ -297,9 +297,8 @@ describe('wielokrotne powiązania zdań i limit 2 na słowo', () => {
       expect(sents[0].hanzi).toBe('她把我当作好朋友');
       expect(sents[0].translationPl).toBe('She thinks of me as her best friend.');
 
-      // Znaczenia 当作 i 真 zostały naprawione:
-      expect((await db.words.get(dangzuo.id))?.meaningPl).not.toBe('dàng zuò');
-      expect((await db.words.get(dangzuo.id))?.meaningPl.length).toBeGreaterThan(3);
+      // Zdublowany pinyin został wyczyszczony bez dopisywania automatycznych tłumaczeń ze słownika:
+      expect((await db.words.get(dangzuo.id))?.meaningPl).toBe('');
       expect((await db.words.get(zhen.id))?.meaningPl).toBe('really');
     } finally {
       setHskDictForTest(null);

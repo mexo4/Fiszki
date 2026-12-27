@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fiszki-chinski-v5';
+const CACHE_NAME = 'fiszki-chinski-v6';
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg', './data/hsk.json'];
 
 self.addEventListener('install', (event) => {
@@ -22,9 +22,12 @@ self.addEventListener('fetch', (event) => {
   // Zewnętrzne API (tłumaczenia, GitHub Gist) zawsze idą bezpośrednio przez sieć.
   if (url.origin !== self.location.origin) return;
 
-  // Network-first dla HTML/JS/CSS (zawsze świeża wersja online), cache fallback offline.
+  // Dla nawigacji (index.html) omijamy 10-minutowy HTTP cache GitHub Pages, żeby telefon zawsze pobierał nową wersję od razu.
+  const isNav = req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('/index.html');
+  const networkFetch = isNav ? fetch(req, { cache: 'no-cache' }) : fetch(req);
+
   event.respondWith(
-    fetch(req)
+    networkFetch
       .then((res) => {
         if (res.ok) {
           const clone = res.clone();

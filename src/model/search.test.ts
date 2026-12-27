@@ -40,6 +40,8 @@ describe('wyszukiwanie', () => {
 
   it('stripDuplicatedPinyin czyści zdublowany pinyin ze znaczenia bez fałszywych trafień', () => {
     expect(stripDuplicatedPinyin('ài', 'ài - to love')).toBe('to love');
+    expect(stripDuplicatedPinyin('zǒu', 'zǒu -; walk, go on foot; leave, depart')).toBe('walk, go on foot; leave, depart');
+    expect(stripDuplicatedPinyin('gān jìng', 'clean (gānjìng)')).toBe('clean');
     expect(stripDuplicatedPinyin('zhēn', 'zhēn - really')).toBe('really');
     expect(stripDuplicatedPinyin('dǒng', 'dǒng – to understand')).toBe('to understand');
     expect(stripDuplicatedPinyin('dàng zuò', 'dàng zuò')).toBe('');
