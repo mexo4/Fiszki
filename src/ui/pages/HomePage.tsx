@@ -3,21 +3,33 @@ import { Link } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
 import { loadSampleData } from '../../db/seed';
-import { attempts } from '../../model/mastery';
+import { SpeakButton } from '../components/SpeakButton';
 
-/** Strona główna: liczby i szybki dostęp do nauki, biblioteki, zestawów i narzędzi. */
+function pluralDecks(n: number): string {
+  if (n === 1) return '1 zestaw';
+  const last = n % 10;
+  const lastTwo = n % 100;
+  if (last >= 2 && last <= 4 && !(lastTwo >= 12 && lastTwo <= 14)) return `${n} zestawy`;
+  return `${n} zestawów`;
+}
+
+/**
+ * Strona główna w stylu aplikacji ze zrzutu ekranu:
+ *  - u góry interaktywny podgląd fiszki (karuzela z kropkami i przyciskiem pełnego ekranu),
+ *  - tytuł i liczba słów/zdań,
+ *  - stos ciemnych, zaokrąglonych kart-przycisków z kolorowymi ikonami.
+ */
 export function HomePage() {
-  const counts = useLiveQuery(async () => {
-    const [words, sentences, decks, progress] = await Promise.all([
-      db.words.count(),
+  const data = useLiveQuery(async () => {
+    const [words, sentences, decks] = await Promise.all([
+      db.words.orderBy('createdAt').toArray(),
       db.sentences.count(),
       db.decks.count(),
-      db.progress.toArray(),
     ]);
-    const practiced = progress.filter((p) => attempts(p) > 0).length;
-    const difficult = progress.filter((p) => p.difficult).length;
-    return { words, sentences, decks, practiced, difficult };
+    return { words, sentences, decks };
   });
+  const [previewIdx, setPreviewIdx] = useState(0);
+  const [previewFlipped, setPreviewFlipped] = useState(false);
   const [message, setMessage] = useState('');
 
   async function handleLoadSample() {
@@ -29,48 +41,181 @@ export function HomePage() {
     }
   }
 
-  if (!counts) return <p>Ładowanie…</p>;
+  if (!data) return <p className="muted">Ładowanie…</p>;
+
+  const previewList = data.words.slice(0, 10);
+  const safeIdx = previewList.length ? previewIdx % previewList.length : 0;
+  const previewWord = previewList[safeIdx];
+
+  function movePreview(delta: number) {
+    if (previewList.length === 0) return;
+    setPreviewFlipped(false);
+    setPreviewIdx((i) => (i + delta + previewList.length) % previewList.length);
+  }
 
   return (
-    <section>
-      <h1>Nauka chińskiego z fiszek</h1>
-      <div className="stat-row">
-        <div className="stat"><strong>{counts.words}</strong><span>słów</span></div>
-        <div className="stat"><strong>{counts.sentences}</strong><span>zdań</span></div>
-        <div className="stat"><strong>{counts.decks}</strong><span>zestawów</span></div>
-      </div>
-
-      <div className="actions">
-        <Link className="btn primary" to="/nauka">Rozpocznij naukę</Link>
-        <Link className="btn" to="/slowo/nowe">+ Dodaj słowo</Link>
-        <Link className="btn" to="/biblioteka">Biblioteka</Link>
-        <Link className="btn" to="/zestawy">Zestawy</Link>
-      </div>
-
-      {counts.words > 0 && (
-        <div className="card">
-          <div className="quick-row">
-            <span>Przećwiczonych fiszek: <strong>{counts.practiced}</strong> z {counts.words + counts.sentences}</span>
-            <span>Trudnych: <strong>{counts.difficult}</strong></span>
+    <section className="home-wrap">
+      {previewWord ? (
+        <div className="preview-section">
+          <div
+            className="preview-card"
+            role="button"
+            tabIndex={0}
+            aria-label="Podgląd fiszki — kliknij, aby odwrócić"
+            onClick={() => setPreviewFlipped((f) => !f)}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPreviewFlipped((f) => !f); } }}
+          >
+            <div className="preview-card-top">
+              <SpeakButton text={previewWord.hanzi} label="" className="icon-btn" title="Odtwórz wymowę" />
+              <Link
+                to="/nauka?start=both"
+                className="icon-btn"
+                title="Ucz się na pełnym ekranie"
+                aria-label="Ucz się na pełnym ekranie"
+                onClick={(e) => e.stopPropagation()}
+              >
+                ⛶
+              </Link>
+            </div>
+            <div className="preview-card-body">
+              {!previewFlipped ? (
+                <div className="preview-hanzi" lang="zh-CN">{previewWord.hanzi}</div>
+              ) : (
+                <>
+                  <div className="pinyin big">{previewWord.pinyin || '—'}</div>
+                  <div className="preview-meaning">{previewWord.meaningPl || '—'}</div>
+                </>
+              )}
+            </div>
+            {previewList.length > 1 && (
+              <div className="preview-arrows" onClick={(e) => e.stopPropagation()}>
+                <button type="button" className="icon-btn sm" aria-label="Poprzednie słowo" onClick={() => movePreview(-1)}>‹</button>
+                <button type="button" className="icon-btn sm" aria-label="Następne słowo" onClick={() => movePreview(1)}>›</button>
+              </div>
+            )}
           </div>
+          {previewList.length > 1 && (
+            <div className="dots" aria-hidden="true">
+              {previewList.map((w, i) => (
+                <button
+                  key={w.id}
+                  type="button"
+                  className={`dot ${i === safeIdx ? 'active' : ''}`}
+                  onClick={() => { setPreviewFlipped(false); setPreviewIdx(i); }}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="preview-card empty-preview">
+          <div className="preview-hanzi" lang="zh-CN">学</div>
+          <p className="muted small">Dodaj pierwsze słowo lub wczytaj przykłady, aby rozpocząć naukę.</p>
           <div className="actions">
-            <Link className="btn small" to="/statystyki">Statystyki i trudne</Link>
-            <Link className="btn small" to="/import">Import CSV/TSV</Link>
-            <Link className="btn small" to="/ustawienia">Ustawienia i kopia</Link>
+            <Link className="btn primary" to="/slowo/nowe">+ Dodaj słowo</Link>
+            <button className="btn" type="button" onClick={() => void handleLoadSample()}>Przykładowe dane</button>
           </div>
         </div>
       )}
 
-      {counts.words === 0 && (
-        <div className="card muted-card">
-          <p>Biblioteka jest pusta. Dodaj pierwsze słowo (wystarczy wpisać hanzi — reszta uzupełni się sama), zaimportuj plik z Anki albo wczytaj dane przykładowe.</p>
-          <div className="actions">
-            <button className="btn" onClick={handleLoadSample}>Wczytaj przykładowe dane</button>
-            <Link className="btn" to="/import">Importuj CSV/TSV</Link>
-          </div>
-        </div>
-      )}
       {message && <p className="notice" role="status">{message}</p>}
+
+      <div className="home-heading">
+        <h1>Fiszki 中文</h1>
+        <p className="home-meta">
+          {data.words.length} słów <span className="sep">|</span> {data.sentences} zdań <span className="sep">|</span> {pluralDecks(data.decks)}
+        </p>
+      </div>
+
+      <div className="mode-list">
+        <Link className="mode-card" to="/nauka?start=both">
+          <span className="mode-icon ic-blue" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+              <rect x="3" y="6" width="13" height="11" rx="2" fill="#4255ff" />
+              <rect x="8" y="9" width="13" height="11" rx="2" fill="#63d2ff" />
+            </svg>
+          </span>
+          <span className="mode-label">Fiszki</span>
+          <span className="mode-sub">słowa i zdania</span>
+        </Link>
+
+        <Link className="mode-card" to="/nauka">
+          <span className="mode-icon ic-cyan" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#63d2ff" strokeWidth="2.2" strokeLinecap="round">
+              <circle cx="12" cy="12" r="7" strokeDasharray="3 3.5" />
+              <circle cx="12" cy="5" r="2" fill="#4255ff" stroke="none" />
+            </svg>
+          </span>
+          <span className="mode-label">Ucz się</span>
+          <span className="mode-sub">wybierz tryb i zakres</span>
+        </Link>
+
+        <Link className="mode-card" to="/biblioteka">
+          <span className="mode-icon ic-indigo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+              <rect x="5" y="4" width="14" height="16" rx="2" fill="#4255ff" />
+              <path d="M8 9h8M8 13h8M8 17h5" stroke="#cfe8ff" strokeWidth="1.8" strokeLinecap="round" />
+            </svg>
+          </span>
+          <span className="mode-label">Biblioteka</span>
+          <span className="mode-sub">szukaj i filtruj</span>
+        </Link>
+
+        <Link className="mode-card" to="/zestawy">
+          <span className="mode-icon ic-teal" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+              <rect x="3" y="6" width="10" height="6" rx="1.5" fill="#4255ff" />
+              <rect x="11" y="12" width="10" height="6" rx="1.5" fill="#63d2ff" />
+            </svg>
+          </span>
+          <span className="mode-label">Zestawy</span>
+          <span className="mode-sub">grupy i auto-podział</span>
+        </Link>
+
+        <Link className="mode-card" to="/slowo/nowe">
+          <span className="mode-icon ic-mint" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#37d687" strokeWidth="2.4" strokeLinecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </span>
+          <span className="mode-label">Dodaj słowo</span>
+          <span className="mode-sub">auto-uzupełnianie</span>
+        </Link>
+
+        <Link className="mode-card" to="/import">
+          <span className="mode-icon ic-violet" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#9aa8ff" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 4v11m0 0-4-4m4 4 4-4" />
+              <path d="M5 18h14" />
+            </svg>
+          </span>
+          <span className="mode-label">Import CSV / TSV</span>
+          <span className="mode-sub">z Anki lub arkusza</span>
+        </Link>
+
+        <Link className="mode-card" to="/statystyki">
+          <span className="mode-icon ic-orange" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+              <rect x="4" y="13" width="4" height="7" rx="1" fill="#ff9852" />
+              <rect x="10" y="9" width="4" height="11" rx="1" fill="#ffcd1f" />
+              <rect x="16" y="5" width="4" height="15" rx="1" fill="#37d687" />
+            </svg>
+          </span>
+          <span className="mode-label">Statystyki i trudne</span>
+          <span className="mode-sub">postępy i powtórki</span>
+        </Link>
+
+        <Link className="mode-card" to="/ustawienia">
+          <span className="mode-icon ic-slate" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#a8b2d1" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+          </span>
+          <span className="mode-label">Ustawienia</span>
+          <span className="mode-sub">głos TTS i kopia</span>
+        </Link>
+      </div>
     </section>
   );
 }

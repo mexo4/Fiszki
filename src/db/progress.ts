@@ -19,13 +19,25 @@ export async function recordAnswer(
   result: ReviewResult,
   sessionId: string,
   at = Date.now(),
-): Promise<Progress> {
+): Promise<{ previous: Progress; next: Progress; reviewId: number }> {
   return db.transaction('rw', [db.progress, db.reviews], async () => {
-    const current = await getProgress(db, cardKey);
-    const next = applyAnswer(current, result, at);
+    const previous = await getProgress(db, cardKey);
+    const next = applyAnswer(previous, result, at);
     await db.progress.put(next);
-    await db.reviews.add({ cardKey, result, at, sessionId });
-    return next;
+    const reviewId = (await db.reviews.add({ cardKey, result, at, sessionId })) as number;
+    return { previous, next, reviewId };
+  });
+}
+
+/** Cofa ostatnią ocenę (przywra poprzedni rekord postępu i usuwa wpis z historii). */
+export async function undoAnswer(
+  db: FiszkiDB,
+  previous: Progress,
+  reviewId: number,
+): Promise<void> {
+  await db.transaction('rw', [db.progress, db.reviews], async () => {
+    await db.progress.put(previous);
+    await db.reviews.delete(reviewId);
   });
 }
 

@@ -1,4 +1,4 @@
-import { HashRouter, NavLink, Route, Routes } from 'react-router';
+import { HashRouter, Link, NavLink, Route, Routes, useLocation } from 'react-router';
 import { HomePage } from './ui/pages/HomePage';
 import { LibraryPage } from './ui/pages/LibraryPage';
 import { WordDetailPage } from './ui/pages/WordDetailPage';
@@ -9,27 +9,28 @@ import { StatsPage } from './ui/pages/StatsPage';
 import { ImportPage } from './ui/pages/ImportPage';
 import { SettingsPage } from './ui/pages/SettingsPage';
 
-/**
- * Główny komponent aplikacji z kompletną nawigacją po wszystkich 10 widokach:
- * Start, Nauka (konfiguracja + fiszka + podsumowanie), Biblioteka, Szczegóły słowa,
- * Dodawanie/edycja słowa, Zestawy, Statystyki i trudne, Import CSV/TSV, Ustawienia.
- */
-export function App() {
+function AppLayout() {
+  const { pathname, search } = useLocation();
+  // Na ekranie aktywnej sesji „Fiszki” (/?start=...) ukrywamy główną nawigację, żeby nie rozpraszała.
+  const isFullscreenStudy = pathname === '/nauka' && search.includes('start=');
+
   return (
-    <HashRouter>
-      <header className="topbar">
-        <NavLink to="/" className="brand">Fiszki 中文</NavLink>
-        <nav aria-label="Nawigacja główna">
-          <NavLink to="/" end>Start</NavLink>
-          <NavLink to="/nauka">Nauka</NavLink>
-          <NavLink to="/biblioteka">Biblioteka</NavLink>
-          <NavLink to="/zestawy">Zestawy</NavLink>
-          <NavLink to="/statystyki">Statystyki</NavLink>
-          <NavLink to="/import">Import</NavLink>
-          <NavLink to="/ustawienia">Ustawienia</NavLink>
-        </nav>
-      </header>
-      <main className="container">
+    <>
+      {!isFullscreenStudy && (
+        <header className="topbar">
+          <NavLink to="/" className="brand">Fiszki 中文</NavLink>
+          <nav aria-label="Nawigacja główna">
+            <NavLink to="/" end>Start</NavLink>
+            <NavLink to="/nauka">Nauka</NavLink>
+            <NavLink to="/biblioteka">Biblioteka</NavLink>
+            <NavLink to="/zestawy">Zestawy</NavLink>
+            <NavLink to="/statystyki">Statystyki</NavLink>
+            <NavLink to="/import">Import</NavLink>
+            <NavLink to="/ustawienia">Ustawienia</NavLink>
+          </nav>
+        </header>
+      )}
+      <main className={isFullscreenStudy ? 'container study-container' : 'container'}>
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/nauka" element={<StudyPage />} />
@@ -41,9 +42,25 @@ export function App() {
           <Route path="/statystyki" element={<StatsPage />} />
           <Route path="/import" element={<ImportPage />} />
           <Route path="/ustawienia" element={<SettingsPage />} />
-          <Route path="*" element={<p>Nie ma takiej strony.</p>} />
+          <Route
+            path="*"
+            element={
+              <div className="card">
+                <p>Nie ma takiej strony.</p>
+                <Link className="btn primary" to="/">Wróć na start</Link>
+              </div>
+            }
+          />
         </Routes>
       </main>
+    </>
+  );
+}
+
+export function App() {
+  return (
+    <HashRouter>
+      <AppLayout />
     </HashRouter>
   );
 }

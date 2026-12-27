@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../db/database';
-import { progressMap, recordAnswer, setDifficult } from '../../db/progress';
+import { progressMap, recordAnswer, setDifficult, undoAnswer } from '../../db/progress';
 import { buildSessionCards, type StudyCard, type StudyMode, type StudyScope } from '../../session/buildSession';
 import { newId } from '../../model/id';
 import type { CardKey, Progress, ReviewResult } from '../../model/types';
@@ -14,18 +14,24 @@ type Phase = 'config' | 'session' | 'summary';
 interface SessionAnswer {
   card: StudyCard;
   result: ReviewResult;
+  previous: Progress;
+  reviewId: number;
 }
 
 /**
- * Widoki 5, 6, 7: konfiguracja sesji → nauka (odwracanie + ocena) → podsumowanie.
- * Brak dziennych limitów, harmonogramu czy przymusowych powtórek.
+ * Widoki 5, 6, 7: konfiguracja sesji → fiszka (ciemny układ w stylu Quizleta) → podsumowanie.
+ * Obsługuje też natychmiastowe uruchomienie przez `/nauka?start=both|words|sentences`.
  */
 export function StudyPage() {
   const [params] = useSearchParams();
+  const navigate = useNavigate();
+  const autoStartMode = params.get('start') as StudyMode | null;
+  const didAutoStart = useRef(false);
+
   const [phase, setPhase] = useState<Phase>('config');
 
   // Konfiguracja sesji
-  const [mode, setMode] = useState<StudyMode>('both');
+  const [mode, setMode] = useState<StudyMode>(autoStartMode ?? 'both');
   const [scopeType, setScopeType] = useState<'all' | 'deck' | 'hsk' | 'topic' | 'difficult' | 'range'>(
     (params.get('zakres') as 'difficult' | 'deck' | null) ?? 'all',
   );
@@ -34,7 +40,7 @@ export function StudyPage() {
   const [topic, setTopic] = useState('');
   const [rangeStart, setRangeStart] = useState('1');
   const [rangeEnd, setRangeEnd] = useState('30');
-  const [limit, setLimit] = useState(''); // pusty = wszystkie
+  const [limit, setLimit] = useState('');
   const [shuffle, setShuffle] = useState(true);
   const [onlyNotMastered, setOnlyNotMastered] = useState(false);
 
@@ -64,7 +70,7 @@ export function StudyPage() {
     return [...set].sort((a, b) => a.localeCompare(b, 'pl'));
   }, [library]);
 
-  function resolveScope(): StudyScope {
+  const resolveScope = useCallback((): StudyScope => {
     if (scopeType === 'deck') {
       const wordIds = (library?.deckItems ?? []).filter((di) => di.deckId === deckId).map((di) => di.wordId);
       return { type: 'deck', deckId, wordIds };
@@ -74,16 +80,16 @@ export function StudyPage() {
     if (scopeType === 'difficult') return { type: 'difficult' };
     if (scopeType === 'range') return { type: 'range', start: Number(rangeStart) || 1, end: Number(rangeEnd) || 30 };
     return { type: 'all' };
-  }
+  }, [scopeType, library?.deckItems, deckId, hskLevel, topic, topics, rangeStart, rangeEnd]);
 
-  function startSession() {
+  const startSession = useCallback((overrideMode?: StudyMode) => {
     if (!library) return;
     const scope = resolveScope();
     const cards = buildSessionCards({
       words: library.words,
       sentences: library.sentences,
       progress: library.pMap,
-      mode,
+      mode: overrideMode ?? mode,
       scope,
       shuffle,
       limit: limit.trim() ? Math.max(1, Number(limit)) : null,
@@ -101,21 +107,33 @@ export function StudyPage() {
     setAnswers([]);
     setLocalProgress(new Map(library.pMap));
     setPhase('session');
-  }
+  }, [library, resolveScope, mode, shuffle, limit, onlyNotMastered]);
+
+  // Natychmiastowy start sesji, jeśli użytkownik kliknął „Fiszki” na stronie głównej.
+  useEffect(() => {
+    if (!library || didAutoStart.current || !autoStartMode) return;
+    didAutoStart.current = true;
+    if (library.words.length > 0) {
+      startSession(autoStartMode);
+    }
+  }, [library, autoStartMode, startSession]);
 
   const currentCard = queue[index];
   const currentProgress = currentCard ? localProgress.get(currentCard.cardKey) : undefined;
 
+  const knownInSession = answers.filter((a) => a.result === 'known').length;
+  const unknownInSession = answers.length - knownInSession;
+
   const handleGrade = useCallback(async (result: ReviewResult) => {
     if (!currentCard) return;
     stopSpeech();
-    const updated = await recordAnswer(db, currentCard.cardKey, result, sessionId);
+    const { previous, next, reviewId } = await recordAnswer(db, currentCard.cardKey, result, sessionId);
     setLocalProgress((prev) => {
-      const next = new Map(prev);
-      next.set(currentCard.cardKey, updated);
-      return next;
+      const m = new Map(prev);
+      m.set(currentCard.cardKey, next);
+      return m;
     });
-    setAnswers((prev) => [...prev, { card: currentCard, result }]);
+    setAnswers((prev) => [...prev, { card: currentCard, result, previous, reviewId }]);
     if (index + 1 >= queue.length) {
       setPhase('summary');
     } else {
@@ -123,6 +141,21 @@ export function StudyPage() {
       setFlipped(false);
     }
   }, [currentCard, index, queue.length, sessionId]);
+
+  const handleUndo = useCallback(async () => {
+    const last = answers[answers.length - 1];
+    if (!last) return;
+    stopSpeech();
+    await undoAnswer(db, last.previous, last.reviewId);
+    setLocalProgress((prev) => {
+      const m = new Map(prev);
+      m.set(last.card.cardKey, last.previous);
+      return m;
+    });
+    setAnswers((prev) => prev.slice(0, -1));
+    setIndex((i) => Math.max(0, i - 1));
+    setFlipped(false);
+  }, [answers]);
 
   const handleToggleDifficult = useCallback(async () => {
     if (!currentCard) return;
@@ -144,7 +177,6 @@ export function StudyPage() {
     });
   }, [currentCard, localProgress]);
 
-  // Skróty klawiaturowe na komputerze: Spacja = odwróć, 1 = nie umiem, 2 = umiem
   useEffect(() => {
     if (phase !== 'session') return;
     function onKeyDown(e: KeyboardEvent) {
@@ -156,13 +188,15 @@ export function StudyPage() {
         void handleGrade('unknown');
       } else if (flipped && e.key === '2') {
         void handleGrade('known');
+      } else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) {
+        void handleUndo();
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, flipped, handleGrade]);
+  }, [phase, flipped, handleGrade, handleUndo]);
 
-  if (!library) return <p>Ładowanie…</p>;
+  if (!library) return <p className="muted">Ładowanie…</p>;
 
   // === WIDOK 5: KONFIGURACJA SESJI ===
   if (phase === 'config') {
@@ -251,7 +285,7 @@ export function StudyPage() {
 
             {configError && <p className="error" role="alert">{configError}</p>}
             <div className="actions">
-              <button className="btn primary" type="button" onClick={startSession}>Start sesji</button>
+              <button className="btn primary" type="button" onClick={() => startSession()}>Start sesji</button>
             </div>
           </div>
         )}
@@ -259,117 +293,152 @@ export function StudyPage() {
     );
   }
 
-  // === WIDOK 6: SESJA NAUKI (jedna fiszka na ekranie) ===
+  // === WIDOK 6: SESJA NAUKI (układ w stylu zrzutów ekranu) ===
   if (phase === 'session' && currentCard) {
     const isSentence = currentCard.kind === 'sentence' && currentCard.sentence;
     const textToSpeak = isSentence ? currentCard.sentence!.hanzi : currentCard.word.hanzi;
+    const pct = queue.length ? Math.round(((index + 1) / queue.length) * 100) : 0;
 
     return (
-      <section className="study-wrap">
-        <div className="study-top">
-          <span className="muted small">
-            {index + 1} / {queue.length} · {isSentence ? 'Zdanie' : 'Słowo'}
-          </span>
-          <button className="btn small" type="button" onClick={() => { stopSpeech(); setPhase('summary'); }}>
-            Zakończ sesję
+      <section className="quizlet-study">
+        <div className="q-topbar">
+          <button
+            type="button"
+            className="circle-btn"
+            aria-label="Zakończ sesję"
+            title="Zakończ sesję"
+            onClick={() => { stopSpeech(); setPhase('summary'); }}
+          >
+            ✕
+          </button>
+          <div className="q-counter">{index + 1} / {queue.length}</div>
+          <button
+            type="button"
+            className="circle-btn"
+            aria-label="Ustawienia"
+            title="Ustawienia"
+            onClick={() => { stopSpeech(); navigate('/ustawienia'); }}
+          >
+            ⚙
           </button>
         </div>
 
+        <div className="q-progress-track" aria-hidden="true">
+          <div className="q-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+
+        <div className="q-pills">
+          <span className="q-pill orange" title="Nie umiem w tej sesji">{unknownInSession}</span>
+          <span className="q-pill green" title="Umiem w tej sesji">{knownInSession}</span>
+        </div>
+
         <div
-          className={`flashcard ${flipped ? 'flipped' : ''}`}
+          className={`q-card ${flipped ? 'flipped' : ''}`}
           role="button"
           tabIndex={0}
           aria-label={flipped ? 'Karta odwrócona' : 'Odwróć fiszkę'}
           onClick={() => { if (!flipped) setFlipped(true); }}
-          onKeyDown={(e) => { if (e.key === 'Enter' && !flipped) setFlipped(true); }}
+          onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && !flipped) { e.preventDefault(); setFlipped(true); } }}
         >
-          <div className="flashcard-kind small muted">
-            {isSentence ? 'ZDANIE' : 'SŁOWO'}
-            {currentProgress?.difficult ? ' · ★ trudna' : ''}
+          <div className="q-card-tools">
+            <SpeakButton
+              text={textToSpeak}
+              label=""
+              className="icon-btn"
+              title={isSentence ? 'Odtwórz wymowę zdania' : 'Odtwórz wymowę słowa'}
+            />
+            <button
+              type="button"
+              className={`icon-btn star-btn ${currentProgress?.difficult ? 'active' : ''}`}
+              aria-label={currentProgress?.difficult ? 'Zdejmij oznaczenie trudna' : 'Oznacz jako trudną'}
+              title={currentProgress?.difficult ? 'Zdejmij „trudna”' : 'Oznacz jako trudną'}
+              onClick={(e) => { e.stopPropagation(); void handleToggleDifficult(); }}
+            >
+              {currentProgress?.difficult ? '★' : '☆'}
+            </button>
           </div>
 
-          <div className={isSentence ? 'flashcard-front-sent' : 'flashcard-front-word'} lang="zh-CN">
-            {textToSpeak}
-          </div>
+          <div className="q-card-center">
+            <div className={isSentence ? 'q-sent' : 'q-word'} lang="zh-CN">
+              {textToSpeak}
+            </div>
 
-          {/* Oddzielne przyciski wymowy słowa i zdania — działają bez odwracania fiszki */}
-          <div className="flashcard-audio">
-            {isSentence ? (
-              <>
-                <SpeakButton text={currentCard.sentence!.hanzi} label="Zdanie" title="Odtwórz wymowę zdania" />
-                {flipped && (
-                  <SpeakButton text={currentCard.word.hanzi} label={`Słowo: ${currentCard.word.hanzi}`} title="Odtwórz wymowę powiązanego słowa" />
+            {flipped && (
+              <div className="q-back">
+                {isSentence ? (
+                  <>
+                    <div className="pinyin big">{currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                    <div className="q-meaning">{currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}</div>
+                    {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
+                    <div className="q-linked">
+                      <span className="small muted">Słowo: <strong lang="zh-CN">{currentCard.word.hanzi}</strong> ({currentCard.word.pinyin}) — {currentCard.word.meaningPl}</span>
+                      <SpeakButton text={currentCard.word.hanzi} label="" className="icon-btn sm" title="Odtwórz wymowę powiązanego słowa" />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="pinyin big">{currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}</div>
+                    <div className="q-meaning">{currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}</div>
+                    {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
+                    {currentCard.word.topics.length > 0 && (
+                      <div className="q-topics">
+                        {currentCard.word.topics.map((t) => <span key={t} className="badge">{t}</span>)}
+                      </div>
+                    )}
+                    {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
+                  </>
                 )}
-              </>
-            ) : (
-              <SpeakButton text={currentCard.word.hanzi} label="Wymowa słowa" title="Odtwórz wymowę słowa" />
+              </div>
             )}
           </div>
-
-          {flipped ? (
-            <div className="flashcard-back">
-              {isSentence ? (
-                <>
-                  <div className="pinyin big">
-                    {currentCard.sentence!.pinyin || <em className="muted">brak pinyinu</em>}
-                  </div>
-                  <div className="meaning">
-                    {currentCard.sentence!.translationPl || <em className="muted">brak tłumaczenia</em>}
-                  </div>
-                  {currentCard.sentence!.notes && <div className="small muted">{currentCard.sentence!.notes}</div>}
-                  <div className="small muted linked-word">
-                    Powiązane słowo: <strong lang="zh-CN">{currentCard.word.hanzi}</strong> ({currentCard.word.pinyin}) — {currentCard.word.meaningPl}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="pinyin big">
-                    {currentCard.word.pinyin || <em className="muted">brak pinyinu</em>}
-                  </div>
-                  <div className="meaning">
-                    {currentCard.word.meaningPl || <em className="muted">brak znaczenia</em>}
-                  </div>
-                  {currentCard.word.extraMeanings && <div className="muted">{currentCard.word.extraMeanings}</div>}
-                  {currentCard.word.notes && <div className="small muted">{currentCard.word.notes}</div>}
-                </>
-              )}
-            </div>
-          ) : (
-            <p className="muted small">Kliknij fiszkę (lub Spacja), aby zobaczyć odpowiedź</p>
-          )}
+          <div className="q-card-foot small muted">
+            {isSentence ? 'ZDANIE' : 'SŁOWO'}
+          </div>
         </div>
 
-        <div className="study-controls">
+        <div className="q-bottom">
+          <button
+            type="button"
+            className="icon-btn undo-btn"
+            aria-label="Cofnij ostatnią ocenę"
+            title="Cofnij ostatnią ocenę"
+            disabled={answers.length === 0}
+            onClick={() => void handleUndo()}
+          >
+            ↩
+          </button>
+
           {!flipped ? (
-            <button className="btn primary big-btn" type="button" onClick={() => setFlipped(true)}>
+            <button className="btn primary q-flip-btn" type="button" onClick={() => setFlipped(true)}>
               Pokaż odpowiedź
             </button>
           ) : (
-            <div className="grade-row">
-              <button className="btn danger big-btn" type="button" onClick={() => void handleGrade('unknown')}>
-                ✗ Nie umiem (1)
+            <div className="q-grade-row">
+              <button className="q-grade-btn orange" type="button" onClick={() => void handleGrade('unknown')}>
+                Nie umiem
               </button>
-              <button className="btn ok big-btn" type="button" onClick={() => void handleGrade('known')}>
-                ✓ Umiem (2)
+              <button className="q-grade-btn green" type="button" onClick={() => void handleGrade('known')}>
+                Umiem
               </button>
             </div>
           )}
-          <div className="study-subactions">
-            <button className="btn small" type="button" onClick={() => void handleToggleDifficult()}>
-              {currentProgress?.difficult ? '★ Zdejmij „trudna”' : '☆ Oznacz jako trudną'}
-            </button>
-            <Link className="btn small" to={`/slowo/${currentCard.wordId}`} target="_blank" rel="noreferrer">
-              Zobacz słowo
-            </Link>
-          </div>
+
+          <Link
+            to={`/slowo/${currentCard.wordId}`}
+            className="icon-btn"
+            title="Zobacz szczegóły słowa"
+            aria-label="Zobacz szczegóły słowa"
+          >
+            ›
+          </Link>
         </div>
       </section>
     );
   }
 
   // === WIDOK 7: PODSUMOWANIE SESJI ===
-  const known = answers.filter((a) => a.result === 'known').length;
-  const unknown = answers.length - known;
+  const known = knownInSession;
+  const unknown = unknownInSession;
   const acc = answers.length ? Math.round((known / answers.length) * 100) : 0;
 
   return (
@@ -377,8 +446,8 @@ export function StudyPage() {
       <h1>Podsumowanie sesji</h1>
       <div className="stat-row">
         <div className="stat"><strong>{answers.length}</strong><span>ocenionych</span></div>
-        <div className="stat"><strong>{known}</strong><span>umiem</span></div>
-        <div className="stat"><strong>{unknown}</strong><span>nie umiem</span></div>
+        <div className="stat stat-green"><strong>{known}</strong><span>umiem</span></div>
+        <div className="stat stat-orange"><strong>{unknown}</strong><span>nie umiem</span></div>
       </div>
       <p className="muted">Skuteczność w tej sesji: <strong>{acc}%</strong></p>
 

@@ -13,9 +13,8 @@ interface Props {
 }
 
 /**
- * Formularz zdania – używany do dodawania i edycji.
- * Po wpisaniu chińskiego zdania pinyin uzupełnia się automatycznie offline,
- * a tłumaczenie na polski podpowiada się online (MyMemory), jeśli pole nie było edytowane ręcznie.
+ * Formularz zdania – ciche automatyczne uzupełnianie pinyinu (offline)
+ * i tłumaczenia na polski (online) po wpisaniu chińskiego zdania.
  */
 export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props) {
   const isNew = !initial;
@@ -24,7 +23,6 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
   const [translationPl, setTranslationPl] = useState(initial?.translationPl ?? '');
   const [notes, setNotes] = useState(initial?.notes ?? '');
   const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
 
   const touched = useRef({
     pinyin: Boolean(initial?.pinyin),
@@ -42,7 +40,6 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
     if (!clean) {
       if (!touched.current.pinyin) setPinyin('');
       if (!touched.current.translationPl) setTranslationPl('');
-      setStatus('');
       return;
     }
     if (!hasChinese(clean)) return;
@@ -51,23 +48,14 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
       setPinyin(generatePinyin(clean));
     }
 
-    if (!settings.autoFillOnline || touched.current.translationPl) {
-      if (settings.autoFillOffline && !touched.current.pinyin) {
-        setStatus('Pinyin uzupełniony automatycznie (offline).');
-      }
-      return;
-    }
+    if (!settings.autoFillOnline || touched.current.translationPl) return;
 
     const controller = new AbortController();
-    setStatus('Uzupełnianie tłumaczenia…');
     const timer = window.setTimeout(async () => {
       const tr = await translateChineseSentence(clean, controller.signal);
       if (controller.signal.aborted) return;
       if (tr && !touched.current.translationPl) {
         setTranslationPl(tr);
-        setStatus('Uzupełniono automatycznie (tłumaczenie online — możesz poprawić).');
-      } else {
-        setStatus('Pinyin uzupełniony offline. Brak tłumaczenia online — możesz wpisać ręcznie.');
       }
     }, 450);
 
@@ -81,15 +69,11 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
     const clean = hanzi.trim();
     if (!clean) return;
     setPinyin(generatePinyin(clean));
-    setStatus('Pobieranie tłumaczenia…');
     const tr = await translateChineseSentence(clean);
     if (tr) {
       setTranslationPl(tr);
       touched.current.pinyin = false;
       touched.current.translationPl = false;
-      setStatus('Uzupełniono automatycznie.');
-    } else {
-      setStatus('Pinyin uzupełniony offline. Nie udało się pobrać tłumaczenia online.');
     }
   }
 
@@ -102,7 +86,6 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
         setPinyin('');
         setTranslationPl('');
         setNotes('');
-        setStatus('');
         touched.current = { pinyin: false, translationPl: false };
       }
       setError('');
@@ -126,19 +109,18 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
           <SpeakButton text={hanzi} label="" title="Odtwórz wymowę zdania" />
         </div>
       </label>
-      {status && <p className="autofill-bar small" role="status">{status}</p>}
       <label>Pinyin
         <input
           value={pinyin}
           onChange={(e) => { setPinyin(e.target.value); touched.current.pinyin = e.target.value.trim() !== ''; }}
-          placeholder="uzupełni się automatycznie"
+          placeholder="np. Tā shì xuésheng."
         />
       </label>
       <label>Tłumaczenie
         <input
           value={translationPl}
           onChange={(e) => { setTranslationPl(e.target.value); touched.current.translationPl = e.target.value.trim() !== ''; }}
-          placeholder="uzupełni się automatycznie (online)"
+          placeholder="np. On jest uczniem."
         />
       </label>
       <label>Notatki
@@ -148,7 +130,7 @@ export function SentenceForm({ initial, submitLabel, onSubmit, onCancel }: Props
       <div className="actions">
         <button className="btn primary" type="submit">{submitLabel}</button>
         {hasChinese(hanzi) && (
-          <button className="btn" type="button" onClick={handleAutoFillClick}>Uzupełnij ponownie</button>
+          <button className="btn" type="button" onClick={() => void handleAutoFillClick()}>Uzupełnij ponownie</button>
         )}
         {onCancel && <button className="btn" type="button" onClick={onCancel}>Anuluj</button>}
       </div>

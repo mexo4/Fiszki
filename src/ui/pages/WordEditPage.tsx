@@ -6,20 +6,15 @@ import { addWord, findPotentialDuplicates, updateWord, type WordInput } from '..
 import { addWordsToDeck, decksOfWord } from '../../db/decks';
 import type { Word } from '../../model/types';
 import { hasChinese, lookupWordOffline } from '../../autofill/dict';
+import { detectTopics } from '../../autofill/topics';
 import { translateChineseWordFallback, translateWordMeanings } from '../../autofill/translate';
 import { loadSettings } from '../../model/settings';
 import { SpeakButton } from '../components/SpeakButton';
 
 /**
  * Formularz dodawania (/slowo/nowe) i edycji (/slowo/:id/edytuj) słowa.
- *
- * AUTOMATYCZNE UZUPEŁNIANIE:
- * Po wpisaniu hanzi (np. 是):
- *  - pinyin (z tonami) uzupełnia się natychmiast OFFLINE (słownik HSK + pinyin-pro),
- *  - poziom HSK uzupełnia się OFFLINE ze słownika HSK (11 470 haseł),
- *  - znaczenie po polsku i dodatkowe znaczenia uzupełniają się automatycznie ONLINE
- *    na podstawie definicji ze słownika HSK.
- * Pola zmienione ręcznie przez użytkownika NIE są nadpisywane.
+ * Po wpisaniu hanzi pinyin, HSK, tematy oraz znaczenie (online) uzupełniają się same.
+ * Pola zmienione ręcznie przez użytkownika nie są nadpisywane.
  */
 export function WordEditPage() {
   const { id } = useParams();
@@ -39,10 +34,8 @@ export function WordEditPage() {
   const [selectedDeckIds, setSelectedDeckIds] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [duplicates, setDuplicates] = useState<Word[]>([]);
-  const [autoStatus, setAutoStatus] = useState('');
-  const [autoBusy, setAutoBusy] = useState(false);
 
-  const touched = useRef({ pinyin: false, meaningPl: false, extraMeanings: false, hsk: false });
+  const touched = useRef({ pinyin: false, meaningPl: false, extraMeanings: false, hsk: false, topics: false });
   const initialHanzi = useRef('');
 
   useEffect(() => {
@@ -59,11 +52,13 @@ export function WordEditPage() {
         meaningPl: Boolean(w.meaningPl),
         extraMeanings: Boolean(w.extraMeanings),
         hsk: w.hskLevel !== null,
+        topics: w.topics.length > 0,
       };
       setLoaded(true);
     });
   }, [id]);
 
+  // Ciche automatyczne uzupełnianie wszystkich pól po wpisaniu hanzi.
   useEffect(() => {
     if (!loaded) return;
     const clean = hanzi.trim();
@@ -75,17 +70,15 @@ export function WordEditPage() {
     if (!clean) {
       if (!touched.current.pinyin) setPinyin('');
       if (!touched.current.hsk) setHsk('');
+      if (!touched.current.topics) setTopics('');
       if (!touched.current.meaningPl) setMeaningPl('');
       if (!touched.current.extraMeanings) setExtraMeanings('');
-      setAutoStatus('');
       return;
     }
     if (!hasChinese(clean)) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
-      setAutoBusy(true);
-      const filled: string[] = [];
       let meaningsEn: string[] = [];
 
       if (settings.autoFillOffline) {
@@ -94,11 +87,13 @@ export function WordEditPage() {
 
         if (!touched.current.pinyin && hit.pinyin) {
           setPinyin(hit.pinyin);
-          filled.push('pinyin');
         }
         if (!touched.current.hsk) {
           setHsk(hit.hskLevel ? String(hit.hskLevel) : '');
-          if (hit.hskLevel) filled.push(`HSK ${hit.hskLevel}`);
+        }
+        if (!touched.current.topics) {
+          const detected = detectTopics(clean, hit.meaningsEn);
+          setTopics(detected.join(', '));
         }
         meaningsEn = hit.meaningsEn;
       }
@@ -111,61 +106,38 @@ export function WordEditPage() {
             );
         if (controller.signal.aborted) return;
         if (tr) {
-          if (!touched.current.meaningPl && tr.meaningPl) {
-            setMeaningPl(tr.meaningPl);
-            filled.push('znaczenie (online)');
-          }
-          if (!touched.current.extraMeanings && tr.extraMeanings) {
-            setExtraMeanings(tr.extraMeanings);
-            filled.push('dodatkowe');
-          }
+          if (!touched.current.meaningPl && tr.meaningPl) setMeaningPl(tr.meaningPl);
+          if (!touched.current.extraMeanings && tr.extraMeanings) setExtraMeanings(tr.extraMeanings);
         }
       }
-
-      setAutoBusy(false);
-      if (filled.length > 0) {
-        setAutoStatus(`Uzupełniono automatycznie: ${filled.join(', ')}. Możesz dowolnie poprawić.`);
-      } else {
-        setAutoStatus('Nie znaleziono dodatkowych danych dla tego zapisu.');
-      }
-    }, 280);
+    }, 240);
 
     return () => {
       controller.abort();
       window.clearTimeout(timer);
-      setAutoBusy(false);
     };
   }, [hanzi, loaded, isNew]);
 
   async function handleForceAutoFill() {
     const clean = hanzi.trim();
     if (!clean) return;
-    setAutoBusy(true);
-    setAutoStatus('Uzupełnianie…');
-    try {
-      const hit = await lookupWordOffline(clean);
-      const filled: string[] = [];
-      if (hit.pinyin) { setPinyin(hit.pinyin); touched.current.pinyin = false; filled.push('pinyin'); }
-      setHsk(hit.hskLevel ? String(hit.hskLevel) : '');
-      touched.current.hsk = false;
-      if (hit.hskLevel) filled.push(`HSK ${hit.hskLevel}`);
+    const hit = await lookupWordOffline(clean);
+    if (hit.pinyin) { setPinyin(hit.pinyin); touched.current.pinyin = false; }
+    setHsk(hit.hskLevel ? String(hit.hskLevel) : '');
+    touched.current.hsk = false;
+    setTopics(detectTopics(clean, hit.meaningsEn).join(', '));
+    touched.current.topics = false;
 
-      const settings = loadSettings();
-      if (settings.autoFillOnline) {
-        const tr = hit.meaningsEn.length > 0
-          ? await translateWordMeanings(hit.meaningsEn)
-          : await translateChineseWordFallback(clean).then((m) => (m ? { meaningPl: m, extraMeanings: '' } : null));
-        if (tr) {
-          setMeaningPl(tr.meaningPl);
-          setExtraMeanings(tr.extraMeanings);
-          touched.current.meaningPl = false;
-          touched.current.extraMeanings = false;
-          filled.push('znaczenie (online)');
-        }
+    if (loadSettings().autoFillOnline) {
+      const tr = hit.meaningsEn.length > 0
+        ? await translateWordMeanings(hit.meaningsEn)
+        : await translateChineseWordFallback(clean).then((m) => (m ? { meaningPl: m, extraMeanings: '' } : null));
+      if (tr) {
+        setMeaningPl(tr.meaningPl);
+        setExtraMeanings(tr.extraMeanings);
+        touched.current.meaningPl = false;
+        touched.current.extraMeanings = false;
       }
-      setAutoStatus(filled.length ? `Uzupełniono: ${filled.join(', ')}.` : 'Brak danych do uzupełnienia.');
-    } finally {
-      setAutoBusy(false);
     }
   }
 
@@ -214,10 +186,7 @@ export function WordEditPage() {
   return (
     <section>
       <h1>{isNew ? 'Nowe słowo' : 'Edycja słowa'}</h1>
-      <p className="muted small">
-        Wpisz tylko chińskie znaki — pinyin, poziom HSK i tłumaczenie uzupełnią się same.
-      </p>
-      <form className="form" onSubmit={handleSubmit}>
+      <form className="card form" onSubmit={handleSubmit}>
         <label>Hanzi *
           <div className="input-with-action">
             <input
@@ -226,36 +195,25 @@ export function WordEditPage() {
               lang="zh-CN"
               required
               autoFocus={isNew}
-              placeholder="np. 是, 学, 苹果"
+              placeholder="np. 是, 学, 机场"
               onChange={(e) => { setHanzi(e.target.value); setDuplicates([]); }}
             />
             <SpeakButton text={hanzi} label="" title="Odtwórz wymowę słowa" />
           </div>
         </label>
 
-        {(autoBusy || autoStatus) && (
-          <div className="autofill-bar" role="status">
-            <span className="small">{autoBusy ? 'Uzupełnianie danych…' : autoStatus}</span>
-            {hasChinese(hanzi) && !autoBusy && (
-              <button type="button" className="link-btn small" onClick={handleForceAutoFill}>
-                Odśwież podpowiedzi
-              </button>
-            )}
-          </div>
-        )}
-
         <label>Pinyin (z tonami)
           <input
             value={pinyin}
             onChange={(e) => { setPinyin(e.target.value); touched.current.pinyin = e.target.value.trim() !== ''; }}
-            placeholder="uzupełni się automatycznie"
+            placeholder="np. xué"
           />
         </label>
         <label>Znaczenie po polsku
           <input
             value={meaningPl}
             onChange={(e) => { setMeaningPl(e.target.value); touched.current.meaningPl = e.target.value.trim() !== ''; }}
-            placeholder="uzupełni się automatycznie (online)"
+            placeholder="np. uczyć się"
           />
         </label>
         <label>Dodatkowe znaczenia
@@ -273,13 +231,17 @@ export function WordEditPage() {
             </select>
           </label>
           <label className="grow">Tematy (po przecinku)
-            <input value={topics} onChange={(e) => setTopics(e.target.value)} placeholder="np. szkoła, rodzina" />
+            <input
+              value={topics}
+              onChange={(e) => { setTopics(e.target.value); touched.current.topics = e.target.value.trim() !== ''; }}
+              placeholder="np. szkoła, rodzina"
+            />
           </label>
         </div>
 
         {decks && decks.length > 0 && (
           <fieldset className="fieldset">
-            <legend className="small muted">Przypisz do zestawów (bez duplikowania)</legend>
+            <legend className="small muted">Przypisz do zestawów</legend>
             <div className="chip-row">
               {decks.map((d) => (
                 <label key={d.id} className="chip-check">
@@ -312,8 +274,8 @@ export function WordEditPage() {
             {duplicates.length > 0 ? 'Zapisz mimo to' : 'Zapisz'}
           </button>
           {hasChinese(hanzi) && (
-            <button className="btn" type="button" onClick={handleForceAutoFill} disabled={autoBusy}>
-              Uzupełnij automatycznie
+            <button className="btn" type="button" onClick={() => void handleForceAutoFill()}>
+              Uzupełnij ponownie
             </button>
           )}
           <button className="btn" type="button" onClick={() => navigate(-1)}>Anuluj</button>
