@@ -258,11 +258,11 @@ describe('ukrywanie słów – ogólna reguła', () => {
 
 describe('wielokrotne powiązania zdań i limit 2 na słowo', () => {
   it('autoLinkSentencesToWords łączy zdania z kilkoma słowami, pilnując limitu 2 zdań na słowo', async () => {
-    const w1 = await addWord(db, { hanzi: '我' });
-    const w2 = await addWord(db, { hanzi: '是' });
-    const s1 = await addSentence(db, w1.id, { hanzi: '我是学生。' });
-    await addSentence(db, w1.id, { hanzi: '我是老师。' });
-    await addSentence(db, w1.id, { hanzi: '我是医生。' });
+    const w1 = await addWord(db, { hanzi: '我' }, 1);
+    const w2 = await addWord(db, { hanzi: '是' }, 2);
+    const s1 = await addSentence(db, w1.id, { hanzi: '我是学生。' }, 10);
+    await addSentence(db, w1.id, { hanzi: '我是老师。' }, 20);
+    await addSentence(db, w1.id, { hanzi: '我是医生。' }, 30);
 
     await autoLinkSentencesToWords(db, 2);
     // w2 („是”) miało 0 zdań → dostało dokładnie 2 zdania (nie 3!), bo limit to 2!
