@@ -1,6 +1,7 @@
 import { useEffect, useState, type ChangeEvent } from 'react';
 import { db } from '../../db/database';
 import { clearAllData, downloadJson, exportBackup, restoreBackup, validateBackup } from '../../db/backup';
+import { mergeDuplicateCards } from '../../db/library';
 import { shareBackupFile, syncWithGist } from '../../db/sync';
 import { loadSettings, saveSettings, type AppSettings } from '../../model/settings';
 import { getChineseVoices, isSpeechSupported, speakChinese, type ChineseVoice } from '../../tts/speech';
@@ -82,6 +83,27 @@ export function SettingsPage() {
       setStatus(`Odtworzono kopię (${mode === 'replace' ? 'zastąpienie' : 'scalenie'}): ${res.words} słów, ${res.sentences} zdań.`);
     } catch (err) {
       setStatus(`Błąd kopii zapasowej: ${(err as Error).message}`);
+    }
+  }
+
+  async function handleMergeAllDuplicates() {
+    const res = await mergeDuplicateCards(db);
+    const total = res.removedWordDuplicates + res.removedSentenceDuplicates;
+    if (total === 0) {
+      setStatus('Brak zduplikowanych słów ani zdań w bibliotece.');
+      return;
+    }
+    setStatus(
+      `Scalono duplikaty: usunięto ${res.removedWordDuplicates} powtórzonych słów i ${res.removedSentenceDuplicates} powtórzonych zdań (znaczenia, relacje i postępy połączone).`,
+    );
+    if (settings.syncAuto && settings.syncToken.trim() && navigator.onLine) {
+      void syncWithGist(db, settings.syncToken, settings.syncGistId)
+        .then((syncRes) => {
+          const next: AppSettings = { ...settings, syncGistId: syncRes.gistId, lastSyncedAt: syncRes.syncedAt };
+          setSettings(next);
+          saveSettings(next);
+        })
+        .catch(() => {});
     }
   }
 
@@ -249,6 +271,18 @@ export function SettingsPage() {
             </div>
           </>
         )}
+      </div>
+
+      <div className="card form">
+        <h2>Porządki w bibliotece</h2>
+        <p className="muted small">
+          Jeśli w talii z Anki występowały powtórzone fiszki słów lub zdań, możesz scalić je jednym kliknięciem — aplikacja połączy ich znaczenia, przypisane zdania, zestawy i postęp nauki.
+        </p>
+        <div className="actions">
+          <button className="btn primary" type="button" onClick={() => void handleMergeAllDuplicates()}>
+            Scal zduplikowane słowa i zdania
+          </button>
+        </div>
       </div>
 
       <div className="card form">

@@ -7,16 +7,20 @@ import { createLibrary, deleteLibrary, listLibraries, moveWordsToLibrary, rename
 import {
   applyHiddenCutoffRule,
   autoLinkSentencesToWords,
+  countDuplicateCards,
   deleteSentence,
   deleteSentencesBulk,
   deleteWord,
   deleteWordsBulk,
+  mergeDuplicateCards,
   missingSentenceFields,
   missingWordFields,
   setWordsHidden,
   unhideNextWords,
   type HideDirection,
 } from '../../db/library';
+import { syncWithGist } from '../../db/sync';
+import { loadSettings, saveSettings } from '../../model/settings';
 import { sentenceMatches, stripDuplicatedPinyin, wordMatches } from '../../model/search';
 import { MASTERY_LABELS, masteryOf } from '../../model/mastery';
 import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type CardKey, type Mastery, type Progress } from '../../model/types';
@@ -101,6 +105,10 @@ export function LibraryPage() {
     const hiddenCount = data.words.filter(
       (w) => w.hidden && (libraryFilter === 'all' || wordLibraryId(w) === libraryFilter),
     ).length;
+    const dupCounts = countDuplicateCards(data.words, data.sentences, libraryFilter);
+    const globalDupCounts = libraryFilter === 'all'
+      ? dupCounts
+      : countDuplicateCards(data.words, data.sentences, 'all');
     return {
       libsById,
       wordsById,
@@ -110,13 +118,15 @@ export function LibraryPage() {
       deckWordIds,
       libWordCounts,
       hiddenCount,
+      dupCounts,
+      globalDupCounts,
     };
   }, [data, libraryFilter]);
 
   if (!data || !derived) return <p className="muted">Ładowanie…</p>;
 
   const { libraries, words, sentences, decks } = data;
-  const { libsById, wordsById, pMap, sentenceCount, topics, deckWordIds, libWordCounts, hiddenCount } = derived;
+  const { libsById, wordsById, pMap, sentenceCount, topics, deckWordIds, libWordCounts, hiddenCount, dupCounts, globalDupCounts } = derived;
   const allowedDeckWords = deckFilter !== 'all' ? deckWordIds.get(deckFilter) ?? new Set<string>() : null;
   const wordsInScope = libraryFilter === 'all' ? words : words.filter((w) => wordLibraryId(w) === libraryFilter);
   const effectiveCutoffId = cutoffWordId && wordsInScope.some((w) => w.id === cutoffWordId) ? cutoffWordId : (wordsInScope[0]?.id ?? '');
@@ -302,6 +312,43 @@ export function LibraryPage() {
     setRuleStatus(`Usunięto bibliotekę „${name}”.`);
   }
 
+  async function handleMergeDuplicates() {
+    const res = await mergeDuplicateCards(db, {
+      libraryId: libraryFilter !== 'all' ? libraryFilter : undefined,
+    });
+    const totalRemoved = res.removedWordDuplicates + res.removedSentenceDuplicates;
+    if (totalRemoved === 0) {
+      if (libraryFilter !== 'all' && globalDupCounts.totalExtraCards > 0) {
+        setRuleStatus(
+          `W tej bibliotece nie ma duplikatów — przełącz filtr wyżej na „Wszystkie”, aby scalić ${globalDupCounts.totalExtraCards} duplikatów między bibliotekami.`,
+        );
+      } else {
+        setRuleStatus('Brak zduplikowanych słów ani zdań do scalenia.');
+      }
+      return;
+    }
+
+    const parts: string[] = [];
+    if (res.removedWordDuplicates > 0) {
+      parts.push(`scalono ${res.removedWordDuplicates} zduplikowanych słów`);
+    }
+    if (res.removedSentenceDuplicates > 0) {
+      parts.push(`scalono ${res.removedSentenceDuplicates} zduplikowanych zdań`);
+    }
+    setRuleStatus(`Gotowe: ${parts.join(' oraz ')} (znaczenia, powiązania i postępy zachowane).`);
+
+    // Jeśli włączona jest auto-synchronizacja, zapisz od razu oczyszczoną bazę w Gist.
+    const s = loadSettings();
+    if (s.syncAuto && s.syncToken.trim() && navigator.onLine) {
+      void syncWithGist(db, s.syncToken, s.syncGistId)
+        .then((syncRes) => {
+          const latest = loadSettings();
+          saveSettings({ ...latest, syncGistId: syncRes.gistId, lastSyncedAt: syncRes.syncedAt });
+        })
+        .catch(() => {});
+    }
+  }
+
   async function handleAutoLinkSentences() {
     const res = await autoLinkSentencesToWords(db, 2);
     const parts: string[] = [];
@@ -323,6 +370,16 @@ export function LibraryPage() {
           >
             Biblioteki ({libraries.length})
           </button>
+          {(words.length > 0 || sentences.length > 0) && (
+            <button
+              type="button"
+              className={`btn small ${dupCounts.totalExtraCards > 0 ? 'ok' : ''}`}
+              onClick={() => void handleMergeDuplicates()}
+              title="Bezstratnie łączy powtarzające się słowa oraz powtarzające się zdania (zachowując znaczenia, powiązania i postępy)"
+            >
+              Scal duplikaty{dupCounts.totalExtraCards > 0 ? ` (${dupCounts.totalExtraCards})` : ''}
+            </button>
+          )}
           {words.length > 0 && (
             <button
               type="button"

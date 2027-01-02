@@ -1,7 +1,8 @@
 import type { FiszkiDB } from './database';
-import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type Sentence, type Word } from '../model/types';
+import { recordDeletedTombstones } from './backup';
+import { PRIVATE_LIBRARY_ID, sentenceKey, sentenceWordIds, wordKey, wordLibraryId, type CardKey, type CardKind, type DeckItem, type Progress, type Sentence, type Word } from '../model/types';
 import { countChineseChars } from '../autofill/dict';
-import { stripDuplicatedPinyin } from '../model/search';
+import { stripDuplicatedPinyin, stripTones } from '../model/search';
 import { newId } from '../model/id';
 
 /**
@@ -131,6 +132,7 @@ export async function deleteWordsBulk(db: FiszkiDB, ids: string[]): Promise<void
     if (sentencesToUpdate.length > 0) await db.sentences.bulkPut(sentencesToUpdate);
     await db.deckItems.where('wordId').anyOf(uniqueIds).delete();
     await db.words.bulkDelete(uniqueIds);
+    recordDeletedTombstones(uniqueIds, sentenceIdsToDelete);
   });
 }
 
@@ -142,6 +144,7 @@ export async function deleteSentencesBulk(db: FiszkiDB, ids: string[]): Promise<
     await db.progress.bulkDelete(keys);
     await db.reviews.where('cardKey').anyOf(keys).delete();
     await db.sentences.bulkDelete(uniqueIds);
+    recordDeletedTombstones([], uniqueIds);
   });
 }
 
@@ -289,6 +292,7 @@ export async function deleteSentence(db: FiszkiDB, id: string): Promise<void> {
     await db.progress.delete(key);
     await db.reviews.where('cardKey').equals(key).delete();
     await db.sentences.delete(id);
+    recordDeletedTombstones([], [id]);
   });
 }
 
@@ -366,6 +370,7 @@ export async function autoLinkSentencesToWords(
       await db.reviews.where('cardKey').anyOf(keys).delete();
       await db.deckItems.where('wordId').anyOf(wordsToDelete).delete();
       await db.words.bulkDelete(wordsToDelete);
+      recordDeletedTombstones(wordsToDelete, []);
     }
     if (newSentences.length > 0) {
       await db.sentences.bulkAdd(newSentences);
@@ -488,4 +493,434 @@ export function missingWordFields(w: Word): string[] {
   if (w.hskLevel === null) missing.push('HSK');
   if (w.topics.length === 0) missing.push('temat');
   return missing;
+}
+
+const HAS_TONE_RE = /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/;
+
+export function normalizeWordDupKey(hanzi: string): string {
+  return hanzi.replace(/[\u200b-\u200d\ufeff\s]/g, '');
+}
+
+export function normalizeSentenceDupKey(hanzi: string): string {
+  return hanzi
+    .replace(/[\u200b-\u200d\ufeff\s]/g, '')
+    .replace(/[。！？!?.，,；;：:]+$/, '');
+}
+
+function mergeDistinctPinyins(values: string[]): string {
+  const byToneless = new Map<string, string>();
+  for (const raw of values) {
+    for (const part of raw.split(/\s*\/\s*/)) {
+      const clean = part.trim();
+      if (!clean) continue;
+      const key = stripTones(clean);
+      if (!key) continue;
+      const prev = byToneless.get(key);
+      if (!prev || (!HAS_TONE_RE.test(prev) && HAS_TONE_RE.test(clean))) {
+        byToneless.set(key, clean);
+      }
+    }
+  }
+  return [...byToneless.values()].join(' / ');
+}
+
+function mergeDistinctLines(values: string[], sep: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out.join(sep);
+}
+
+function mergeWordMeanings(mergedPinyin: string, group: Word[]): { meaningPl: string; extraMeanings: string } {
+  let primary = '';
+  const extraParts: string[] = [];
+  const seenSenses = new Set<string>();
+
+  const registerSenses = (text: string) => {
+    for (const seg of text.split(/\s*;\s*/)) {
+      const s = seg.trim();
+      if (!s) continue;
+      seenSenses.add(s.toLowerCase());
+    }
+  };
+
+  for (const w of group) {
+    const cleanedMain = stripDuplicatedPinyin(w.pinyin || mergedPinyin, w.meaningPl).trim();
+    if (cleanedMain && !primary) {
+      primary = cleanedMain;
+      registerSenses(primary);
+    } else if (cleanedMain) {
+      for (const seg of cleanedMain.split(/\s*;\s*/)) {
+        const s = seg.trim();
+        if (s && !seenSenses.has(s.toLowerCase())) {
+          seenSenses.add(s.toLowerCase());
+          extraParts.push(s);
+        }
+      }
+    }
+    if (w.extraMeanings.trim()) {
+      for (const seg of w.extraMeanings.split(/\s*;\s*/)) {
+        const s = stripDuplicatedPinyin(w.pinyin || mergedPinyin, seg).trim();
+        if (s && !seenSenses.has(s.toLowerCase())) {
+          seenSenses.add(s.toLowerCase());
+          extraParts.push(s);
+        }
+      }
+    }
+  }
+
+  return {
+    meaningPl: primary,
+    extraMeanings: extraParts.join('; '),
+  };
+}
+
+function mergeProgressGroup(cardKey: CardKey, kind: CardKind, items: Progress[]): Progress | null {
+  if (items.length === 0) return null;
+  const knownCount = items.reduce((acc, p) => acc + p.knownCount, 0);
+  const unknownCount = items.reduce((acc, p) => acc + p.unknownCount, 0);
+  const difficult = items.some((p) => p.difficult);
+  if (knownCount === 0 && unknownCount === 0 && !difficult) return null;
+
+  const sortedByLatest = [...items].sort((a, b) => {
+    const ta = a.lastReviewedAt ?? -1;
+    const tb = b.lastReviewedAt ?? -1;
+    if (tb !== ta) return tb - ta;
+    return b.streak - a.streak;
+  });
+  return {
+    cardKey,
+    kind,
+    knownCount,
+    unknownCount,
+    streak: sortedByLatest[0].streak,
+    lastReviewedAt: sortedByLatest[0].lastReviewedAt,
+    difficult,
+  };
+}
+
+export interface DuplicateCounts {
+  duplicateWords: number;
+  duplicateSentences: number;
+  totalExtraCards: number;
+}
+
+/** Szybkie liczenie nadmiarowych zduplikowanych słów i zdań (np. do licznika na przycisku w UI). */
+export function countDuplicateCards(
+  words: Word[],
+  sentences: Sentence[],
+  libraryId?: string,
+): DuplicateCounts {
+  const scopedWords = libraryId && libraryId !== 'all'
+    ? words.filter((w) => wordLibraryId(w) === libraryId)
+    : words;
+  const scopedWordIds = new Set(scopedWords.map((w) => w.id));
+
+  const seenWords = new Set<string>();
+  let duplicateWords = 0;
+  for (const w of scopedWords) {
+    const k = normalizeWordDupKey(w.hanzi);
+    if (!k) continue;
+    if (seenWords.has(k)) duplicateWords++;
+    else seenWords.add(k);
+  }
+
+  const scopedSentences = libraryId && libraryId !== 'all'
+    ? sentences.filter((s) => sentenceWordIds(s).some((wid) => scopedWordIds.has(wid)))
+    : sentences;
+  const seenSents = new Set<string>();
+  let duplicateSentences = 0;
+  for (const s of scopedSentences) {
+    const k = normalizeSentenceDupKey(s.hanzi);
+    if (!k) continue;
+    if (seenSents.has(k)) duplicateSentences++;
+    else seenSents.add(k);
+  }
+
+  return {
+    duplicateWords,
+    duplicateSentences,
+    totalExtraCards: duplicateWords + duplicateSentences,
+  };
+}
+
+export interface MergeDuplicatesResult {
+  mergedWordGroups: number;
+  removedWordDuplicates: number;
+  mergedSentenceGroups: number;
+  removedSentenceDuplicates: number;
+}
+
+/**
+ * Bezstratnie scala zduplikowane słowa ORAZ zduplikowane zdania (np. z importów Anki):
+ *  - zachowuje najwcześniejsze `createdAt` (stabilna kolejność nauki i reguł ukrywania),
+ *  - łączy unikalne znaczenia, odczytania pinyinu, tematy, notatki i przynależność do zestawów,
+ *  - przepina wszystkie zdania ze scalonych kopii słów do głównego słowa,
+ *  - scala identyczne zdania (również gdy jedno ma „。” a drugie nie!), łącząc wszystkie ich powiązane słowa (`wordIds`) i tłumaczenia,
+ *  - sumuje postępy nauki (`knownCount`, `unknownCount`, `difficult`, ostatni `streak`) i historię `reviews`,
+ *  - zapisuje tombstony usuniętych duplikatów, aby synchronizacja z GitHub Gist ich nie przywróciła.
+ */
+export async function mergeDuplicateCards(
+  db: FiszkiDB,
+  options?: { libraryId?: string },
+): Promise<MergeDuplicatesResult> {
+  const scopeLib = options?.libraryId && options.libraryId !== 'all' ? options.libraryId : undefined;
+
+  return db.transaction(
+    'rw',
+    [db.words, db.sentences, db.progress, db.reviews, db.deckItems],
+    async () => {
+      const [allWords, allSentences, allProgress, allReviews, allDeckItems] = await Promise.all([
+        db.words.orderBy('createdAt').toArray(),
+        db.sentences.orderBy('createdAt').toArray(),
+        db.progress.toArray(),
+        db.reviews.toArray(),
+        db.deckItems.toArray(),
+      ]);
+
+      const now = Date.now();
+      const progressByKey = new Map<CardKey, Progress>(allProgress.map((p) => [p.cardKey, p]));
+
+      // === KROK 1: SCALANIE SŁÓW ===
+      const candidateWords = scopeLib
+        ? allWords.filter((w) => wordLibraryId(w) === scopeLib)
+        : allWords;
+
+      const wordGroups = new Map<string, Word[]>();
+      for (const w of candidateWords) {
+        const key = normalizeWordDupKey(w.hanzi);
+        if (!key) continue;
+        const list = wordGroups.get(key) ?? [];
+        list.push(w);
+        wordGroups.set(key, list);
+      }
+
+      const wordRemap = new Map<string, string>(); // dupWordId -> keeperWordId
+      const wordsToPut: Word[] = [];
+      const wordIdsToDelete: string[] = [];
+      const progressToPut: Progress[] = [];
+      const progressKeysToDelete: CardKey[] = [];
+      let mergedWordGroups = 0;
+
+      for (const group of wordGroups.values()) {
+        if (group.length < 2) continue;
+        mergedWordGroups++;
+        group.sort((a, b) => a.createdAt - b.createdAt);
+        const keeper = group[0];
+        const dups = group.slice(1);
+        for (const d of dups) {
+          wordRemap.set(d.id, keeper.id);
+          wordIdsToDelete.push(d.id);
+        }
+
+        const mergedPinyin = mergeDistinctPinyins(group.map((w) => w.pinyin));
+        const { meaningPl, extraMeanings } = mergeWordMeanings(mergedPinyin, group);
+        const hskLevel = group.find((w) => w.hskLevel !== null)?.hskLevel ?? null;
+        const topics = normalizeTopics(group.flatMap((w) => w.topics));
+        const notes = mergeDistinctLines(group.map((w) => w.notes), '\n');
+        const hidden = group.some((w) => Boolean(w.hidden));
+
+        wordsToPut.push({
+          ...keeper,
+          hanzi: keeper.hanzi.trim(),
+          pinyin: mergedPinyin,
+          meaningPl,
+          extraMeanings,
+          hskLevel,
+          topics,
+          notes,
+          hidden,
+          updatedAt: now,
+        });
+
+        const groupProg = group
+          .map((w) => progressByKey.get(wordKey(w.id)))
+          .filter((p): p is Progress => Boolean(p));
+        const mergedProg = mergeProgressGroup(wordKey(keeper.id), 'word', groupProg);
+        if (mergedProg) progressToPut.push(mergedProg);
+        for (const d of dups) progressKeysToDelete.push(wordKey(d.id));
+      }
+
+      // Przepnij DeckItems ze scalonych słów na słowo docelowe
+      if (wordRemap.size > 0) {
+        const existingDeckPairs = new Set(
+          allDeckItems
+            .filter((di) => !wordRemap.has(di.wordId))
+            .map((di) => `${di.deckId}|${di.wordId}`),
+        );
+        const deckItemsToAdd: DeckItem[] = [];
+        for (const di of allDeckItems) {
+          const targetWordId = wordRemap.get(di.wordId);
+          if (!targetWordId) continue;
+          const pairKey = `${di.deckId}|${targetWordId}`;
+          if (!existingDeckPairs.has(pairKey)) {
+            existingDeckPairs.add(pairKey);
+            deckItemsToAdd.push({ deckId: di.deckId, wordId: targetWordId, addedAt: di.addedAt });
+          }
+        }
+        await db.deckItems.where('wordId').anyOf(wordIdsToDelete).delete();
+        if (deckItemsToAdd.length > 0) await db.deckItems.bulkPut(deckItemsToAdd);
+      }
+
+      // === KROK 2: PRZEPINANIE I SCALANIE ZDAŃ ===
+      const survivingWordIds = new Set(
+        allWords.filter((w) => !wordRemap.has(w.id)).map((w) => w.id),
+      );
+      const scopedSurvivingWordIds = scopeLib
+        ? new Set(
+            allWords
+              .filter((w) => !wordRemap.has(w.id) && wordLibraryId(w) === scopeLib)
+              .map((w) => w.id),
+          )
+        : survivingWordIds;
+
+      // Najpierw przepnij odniesienia do zduplikowanych słów w każdym zdaniu
+      const remappedSentences: Array<{ sentence: Sentence; wordIdsChanged: boolean }> = [];
+      for (const s of allSentences) {
+        const origIds = sentenceWordIds(s);
+        const nextIds = [...new Set(origIds.map((id) => wordRemap.get(id) ?? id))].filter((id) =>
+          survivingWordIds.has(id),
+        );
+        if (nextIds.length === 0) continue;
+        const changed =
+          nextIds[0] !== s.wordId ||
+          nextIds.length !== origIds.length ||
+          nextIds.some((id, i) => id !== origIds[i]);
+        remappedSentences.push({
+          sentence: changed ? { ...s, wordId: nextIds[0], wordIds: nextIds, updatedAt: now } : s,
+          wordIdsChanged: changed,
+        });
+      }
+
+      const sentenceGroups = new Map<string, Array<{ sentence: Sentence; wordIdsChanged: boolean }>>();
+      const untouchedSentencesToPut: Sentence[] = [];
+
+      for (const entry of remappedSentences) {
+        const inScope = !scopeLib || sentenceWordIds(entry.sentence).some((wid) => scopedSurvivingWordIds.has(wid));
+        if (!inScope) {
+          if (entry.wordIdsChanged) untouchedSentencesToPut.push(entry.sentence);
+          continue;
+        }
+        const key = normalizeSentenceDupKey(entry.sentence.hanzi);
+        if (!key) {
+          if (entry.wordIdsChanged) untouchedSentencesToPut.push(entry.sentence);
+          continue;
+        }
+        const list = sentenceGroups.get(key) ?? [];
+        list.push(entry);
+        sentenceGroups.set(key, list);
+      }
+
+      const sentenceRemap = new Map<string, string>(); // dupSentId -> keeperSentId
+      const sentencesToPut: Sentence[] = [...untouchedSentencesToPut];
+      const sentenceIdsToDelete: string[] = [];
+      let mergedSentenceGroups = 0;
+
+      for (const groupEntries of sentenceGroups.values()) {
+        if (groupEntries.length < 2) {
+          if (groupEntries[0]?.wordIdsChanged) sentencesToPut.push(groupEntries[0].sentence);
+          continue;
+        }
+        mergedSentenceGroups++;
+        const group = groupEntries.map((e) => e.sentence).sort((a, b) => a.createdAt - b.createdAt);
+        const keeper = group[0];
+        const dups = group.slice(1);
+        for (const d of dups) {
+          sentenceRemap.set(d.id, keeper.id);
+          sentenceIdsToDelete.push(d.id);
+        }
+
+        // Preferuj wersję zdania z interpunkcją końcową (np. „。” / „？”)
+        const punctuated = group.find((s) => /[。！？!?]$/.test(s.hanzi.trim()));
+        const bestHanzi = punctuated ? punctuated.hanzi.trim() : keeper.hanzi.trim();
+        const unionWordIds = [...new Set(group.flatMap((s) => sentenceWordIds(s)))].filter((id) =>
+          survivingWordIds.has(id),
+        );
+        const mergedPinyin =
+          group.find((s) => HAS_TONE_RE.test(s.pinyin))?.pinyin.trim() ||
+          group.find((s) => s.pinyin.trim())?.pinyin.trim() ||
+          '';
+        const mergedTranslation = mergeDistinctLines(
+          group.map((s) => stripDuplicatedPinyin(s.pinyin || mergedPinyin, s.translationPl)),
+          '; ',
+        );
+        const mergedNotes = mergeDistinctLines(group.map((s) => s.notes), '\n');
+
+        sentencesToPut.push({
+          ...keeper,
+          wordId: unionWordIds[0] ?? keeper.wordId,
+          wordIds: unionWordIds.length > 0 ? unionWordIds : [keeper.wordId],
+          hanzi: bestHanzi,
+          pinyin: mergedPinyin,
+          translationPl: mergedTranslation,
+          notes: mergedNotes,
+          updatedAt: now,
+        });
+
+        const groupProg = group
+          .map((s) => progressByKey.get(sentenceKey(s.id)))
+          .filter((p): p is Progress => Boolean(p));
+        const mergedProg = mergeProgressGroup(sentenceKey(keeper.id), 'sentence', groupProg);
+        if (mergedProg) progressToPut.push(mergedProg);
+        for (const d of dups) progressKeysToDelete.push(sentenceKey(d.id));
+      }
+
+      // === KROK 3: PRZEPINANIE HISTORII REVIEWS ===
+      const cardKeyRemap = new Map<CardKey, CardKey>();
+      for (const [oldId, newId] of wordRemap) cardKeyRemap.set(wordKey(oldId), wordKey(newId));
+      for (const [oldId, newId] of sentenceRemap) cardKeyRemap.set(sentenceKey(oldId), sentenceKey(newId));
+
+      if (cardKeyRemap.size > 0) {
+        const existingReviewSigs = new Set<string>();
+        for (const r of allReviews) {
+          if (!cardKeyRemap.has(r.cardKey)) {
+            existingReviewSigs.add(`${r.cardKey}|${r.at}|${r.result}|${r.sessionId}`);
+          }
+        }
+        const reviewIdsToDelete: number[] = [];
+        const reviewsToAdd: Array<Omit<typeof allReviews[number], 'id'>> = [];
+        for (const r of allReviews) {
+          const newKey = cardKeyRemap.get(r.cardKey);
+          if (!newKey) continue;
+          if (r.id !== undefined) reviewIdsToDelete.push(r.id);
+          const sig = `${newKey}|${r.at}|${r.result}|${r.sessionId}`;
+          if (!existingReviewSigs.has(sig)) {
+            existingReviewSigs.add(sig);
+            reviewsToAdd.push({
+              cardKey: newKey,
+              result: r.result,
+              at: r.at,
+              sessionId: r.sessionId,
+            });
+          }
+        }
+        if (reviewIdsToDelete.length > 0) await db.reviews.bulkDelete(reviewIdsToDelete);
+        if (reviewsToAdd.length > 0) await db.reviews.bulkAdd(reviewsToAdd);
+      }
+
+      // === KROK 4: ZAPIS ZMIAN W BAZIE I TOMBSTONÓW DLA SYNCHRONIZACJI ===
+      if (wordsToPut.length > 0) await db.words.bulkPut(wordsToPut);
+      if (wordIdsToDelete.length > 0) await db.words.bulkDelete(wordIdsToDelete);
+      if (sentencesToPut.length > 0) await db.sentences.bulkPut(sentencesToPut);
+      if (sentenceIdsToDelete.length > 0) await db.sentences.bulkDelete(sentenceIdsToDelete);
+      if (progressKeysToDelete.length > 0) await db.progress.bulkDelete(progressKeysToDelete);
+      if (progressToPut.length > 0) await db.progress.bulkPut(progressToPut);
+
+      recordDeletedTombstones(wordIdsToDelete, sentenceIdsToDelete);
+
+      return {
+        mergedWordGroups,
+        removedWordDuplicates: wordIdsToDelete.length,
+        mergedSentenceGroups,
+        removedSentenceDuplicates: sentenceIdsToDelete.length,
+      };
+    },
+  );
 }

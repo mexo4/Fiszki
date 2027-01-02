@@ -17,6 +17,47 @@ export interface BackupData {
   decks: Deck[];
   deckItems: DeckItem[];
   libraries?: Library[];
+  deletedWordIds?: string[];
+  deletedSentenceIds?: string[];
+}
+
+const TOMBSTONES_KEY = 'fiszki-chinski:deleted-ids:v1';
+const MAX_TOMBSTONES = 10000;
+
+export function loadDeletedTombstones(): { wordIds: string[]; sentenceIds: string[] } {
+  try {
+    if (typeof localStorage === 'undefined') return { wordIds: [], sentenceIds: [] };
+    const raw = localStorage.getItem(TOMBSTONES_KEY);
+    if (!raw) return { wordIds: [], sentenceIds: [] };
+    const parsed = JSON.parse(raw) as { wordIds?: unknown; sentenceIds?: unknown };
+    return {
+      wordIds: Array.isArray(parsed.wordIds) ? (parsed.wordIds.filter((x) => typeof x === 'string') as string[]) : [],
+      sentenceIds: Array.isArray(parsed.sentenceIds) ? (parsed.sentenceIds.filter((x) => typeof x === 'string') as string[]) : [],
+    };
+  } catch {
+    return { wordIds: [], sentenceIds: [] };
+  }
+}
+
+export function recordDeletedTombstones(wordIds: string[], sentenceIds: string[]): void {
+  if (wordIds.length === 0 && sentenceIds.length === 0) return;
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const cur = loadDeletedTombstones();
+    const nextWords = [...new Set([...cur.wordIds, ...wordIds])].slice(-MAX_TOMBSTONES);
+    const nextSentences = [...new Set([...cur.sentenceIds, ...sentenceIds])].slice(-MAX_TOMBSTONES);
+    localStorage.setItem(TOMBSTONES_KEY, JSON.stringify({ wordIds: nextWords, sentenceIds: nextSentences }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearDeletedTombstones(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(TOMBSTONES_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export async function exportBackup(db: FiszkiDB): Promise<BackupData> {
@@ -29,6 +70,7 @@ export async function exportBackup(db: FiszkiDB): Promise<BackupData> {
     db.deckItems.toArray(),
     db.libraries.toArray(),
   ]);
+  const tombstones = loadDeletedTombstones();
   return {
     format: 'fiszki-chinski-backup',
     version: 1,
@@ -40,6 +82,8 @@ export async function exportBackup(db: FiszkiDB): Promise<BackupData> {
     decks,
     deckItems,
     libraries,
+    ...(tombstones.wordIds.length > 0 ? { deletedWordIds: tombstones.wordIds } : {}),
+    ...(tombstones.sentenceIds.length > 0 ? { deletedSentenceIds: tombstones.sentenceIds } : {}),
   };
 }
 
@@ -73,6 +117,9 @@ export async function restoreBackup(
   mode: 'replace' | 'merge',
 ): Promise<{ words: number; sentences: number; decks: number }> {
   await db.transaction('rw', [db.libraries, db.words, db.sentences, db.progress, db.reviews, db.decks, db.deckItems], async () => {
+    if (backup.deletedWordIds?.length || backup.deletedSentenceIds?.length) {
+      recordDeletedTombstones(backup.deletedWordIds ?? [], backup.deletedSentenceIds ?? []);
+    }
     const libs = backup.libraries ?? [];
     if (mode === 'replace') {
       await Promise.all([
@@ -108,6 +155,7 @@ export async function restoreBackup(
 
 /** Usuwa wszystkie dane z biblioteki (zostawia domyślne biblioteki Prywatna i Anki). */
 export async function clearAllData(db: FiszkiDB): Promise<void> {
+  clearDeletedTombstones();
   await db.transaction('rw', [db.words, db.sentences, db.progress, db.reviews, db.decks, db.deckItems], async () => {
     await Promise.all([
       db.words.clear(),

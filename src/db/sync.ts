@@ -1,6 +1,6 @@
 import type { FiszkiDB } from './database';
 import { exportBackup, restoreBackup, validateBackup, type BackupData } from './backup';
-import type { CardKey, Deck, DeckItem, Library, Progress, Review, Sentence, Word } from '../model/types';
+import { sentenceKey, sentenceWordIds, wordKey, type CardKey, type Deck, type DeckItem, type Library, type Progress, type Review, type Sentence, type Word } from '../model/types';
 
 /**
  * SYNCHRONIZACJA MIĘDZY KOMPUTEREM A TELEFONEM
@@ -12,25 +12,52 @@ import type { CardKey, Deck, DeckItem, Library, Progress, Review, Sentence, Word
 
 const GIST_FILENAME = 'fiszki-sync.json';
 
-/** Bezpieczne dwustronne scalenie dwóch kopii danych (komputer ↔ telefon). */
+/** Bezpieczne dwustronne scalenie dwóch kopii danych (komputer ↔ telefon), z uwzględnieniem usuniętych/scalonych duplikatów. */
 export function mergeBackupData(local: BackupData, remote: BackupData): BackupData {
+  const deletedWordSet = new Set<string>([
+    ...(local.deletedWordIds ?? []),
+    ...(remote.deletedWordIds ?? []),
+  ]);
+  const deletedSentSet = new Set<string>([
+    ...(local.deletedSentenceIds ?? []),
+    ...(remote.deletedSentenceIds ?? []),
+  ]);
+  const deletedCardKeys = new Set<CardKey>([
+    ...[...deletedWordSet].map(wordKey),
+    ...[...deletedSentSet].map(sentenceKey),
+  ]);
+
   const wordsMap = new Map<string, Word>();
-  for (const w of local.words) wordsMap.set(w.id, w);
+  for (const w of local.words) {
+    if (!deletedWordSet.has(w.id)) wordsMap.set(w.id, w);
+  }
   for (const w of remote.words) {
+    if (deletedWordSet.has(w.id)) continue;
     const cur = wordsMap.get(w.id);
     if (!cur || w.updatedAt > cur.updatedAt) wordsMap.set(w.id, w);
   }
 
   const sentencesMap = new Map<string, Sentence>();
-  for (const s of local.sentences) sentencesMap.set(s.id, s);
-  for (const s of remote.sentences) {
-    const cur = sentencesMap.get(s.id);
-    if (!cur || s.updatedAt > cur.updatedAt) sentencesMap.set(s.id, s);
-  }
+  const addOrMergeSentence = (s: Sentence) => {
+    if (deletedSentSet.has(s.id)) return;
+    const validWordIds = sentenceWordIds(s).filter((wid) => !deletedWordSet.has(wid) && wordsMap.has(wid));
+    if (validWordIds.length === 0) return;
+    const normalized: Sentence =
+      validWordIds[0] !== s.wordId || validWordIds.length !== sentenceWordIds(s).length
+        ? { ...s, wordId: validWordIds[0], wordIds: validWordIds }
+        : s;
+    const cur = sentencesMap.get(normalized.id);
+    if (!cur || normalized.updatedAt > cur.updatedAt) sentencesMap.set(normalized.id, normalized);
+  };
+  for (const s of local.sentences) addOrMergeSentence(s);
+  for (const s of remote.sentences) addOrMergeSentence(s);
 
   const progressMap = new Map<CardKey, Progress>();
-  for (const p of local.progress) progressMap.set(p.cardKey, p);
+  for (const p of local.progress) {
+    if (!deletedCardKeys.has(p.cardKey)) progressMap.set(p.cardKey, p);
+  }
   for (const p of remote.progress) {
+    if (deletedCardKeys.has(p.cardKey)) continue;
     const cur = progressMap.get(p.cardKey);
     if (!cur) {
       progressMap.set(p.cardKey, p);
@@ -56,14 +83,15 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
   }
 
   const deckItemsMap = new Map<string, DeckItem>();
-  for (const di of local.deckItems) deckItemsMap.set(`${di.deckId}|${di.wordId}`, di);
-  for (const di of remote.deckItems) {
+  for (const di of [...local.deckItems, ...remote.deckItems]) {
+    if (deletedWordSet.has(di.wordId) || !wordsMap.has(di.wordId)) continue;
     const k = `${di.deckId}|${di.wordId}`;
     if (!deckItemsMap.has(k)) deckItemsMap.set(k, di);
   }
 
   const reviewsMap = new Map<string, Review>();
   for (const r of [...local.reviews, ...remote.reviews]) {
+    if (deletedCardKeys.has(r.cardKey)) continue;
     const key = `${r.cardKey}|${r.at}|${r.result}|${r.sessionId}`;
     if (!reviewsMap.has(key)) reviewsMap.set(key, r);
   }
@@ -85,6 +113,8 @@ export function mergeBackupData(local: BackupData, remote: BackupData): BackupDa
     decks: [...decksMap.values()],
     deckItems: [...deckItemsMap.values()],
     libraries: [...libsMap.values()],
+    ...(deletedWordSet.size > 0 ? { deletedWordIds: [...deletedWordSet] } : {}),
+    ...(deletedSentSet.size > 0 ? { deletedSentenceIds: [...deletedSentSet] } : {}),
   };
 }
 

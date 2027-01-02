@@ -66,4 +66,33 @@ describe('synchronizacja (mergeBackupData)', () => {
     ]);
     expect(picked).toBe('full-pc');
   });
+
+  it('nie przywraca usuniętych/scalonych duplikatów słów i zdań z drugiego urządzenia (tombstones)', () => {
+    const local = emptyBackup();
+    local.words = [{ id: 'w1', hanzi: '学', pinyin: 'xué', meaningPl: 'uczyć się', extraMeanings: '', hskLevel: 1, topics: [], notes: '', createdAt: 1, updatedAt: 50 }];
+    local.deletedWordIds = ['w2_dup'];
+    local.deletedSentenceIds = ['s2_dup'];
+
+    const remote = emptyBackup();
+    remote.words = [
+      { id: 'w1', hanzi: '学', pinyin: 'xué', meaningPl: 'uczyć się', extraMeanings: '', hskLevel: 1, topics: [], notes: '', createdAt: 1, updatedAt: 10 },
+      { id: 'w2_dup', hanzi: '学', pinyin: 'xué', meaningPl: 'duplikat', extraMeanings: '', hskLevel: 1, topics: [], notes: '', createdAt: 2, updatedAt: 20 },
+    ];
+    remote.sentences = [
+      { id: 's1', wordId: 'w2_dup', wordIds: ['w2_dup', 'w1'], hanzi: '他是学生。', pinyin: '', translationPl: '', notes: '', createdAt: 1, updatedAt: 10 },
+      { id: 's2_dup', wordId: 'w1', wordIds: ['w1'], hanzi: '他是学生。', pinyin: '', translationPl: '', notes: '', createdAt: 2, updatedAt: 10 },
+    ];
+    remote.progress = [
+      { cardKey: wordKey('w2_dup'), kind: 'word', knownCount: 2, unknownCount: 0, streak: 2, lastReviewedAt: 99, difficult: false },
+    ];
+
+    const merged = mergeBackupData(local, remote);
+    expect(merged.words.map((w) => w.id)).toEqual(['w1']);
+    expect(merged.sentences.map((s) => s.id)).toEqual(['s1']);
+    expect(merged.sentences[0].wordId).toBe('w1');
+    expect(merged.sentences[0].wordIds).toEqual(['w1']);
+    expect(merged.progress).toHaveLength(0);
+    expect(merged.deletedWordIds).toEqual(['w2_dup']);
+    expect(merged.deletedSentenceIds).toEqual(['s2_dup']);
+  });
 });

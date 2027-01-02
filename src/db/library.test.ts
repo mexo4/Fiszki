@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FiszkiDB } from './database';
 import {
-  addSentence, addWord, applyHiddenCutoffRule, autoLinkSentencesToWords, deleteSentence, deleteWord,
-  findPotentialDuplicates, getWordWithSentences, missingSentenceFields, missingWordFields,
-  sentencesOfWord, setWordsHidden, unhideNextWords, updateSentence, ValidationError,
+  addSentence, addWord, applyHiddenCutoffRule, autoLinkSentencesToWords, countDuplicateCards,
+  deleteSentence, deleteWord, findPotentialDuplicates, getWordWithSentences, mergeDuplicateCards,
+  missingSentenceFields, missingWordFields, sentencesOfWord, setWordsHidden, unhideNextWords,
+  updateSentence, ValidationError,
 } from './library';
 import { setHskDictForTest } from '../autofill/dict';
 import { addWordsToDeck, createDeck, decksOfWord, deleteDeck, removeWordFromDeck, wordIdsInDeck } from './decks';
@@ -303,5 +304,88 @@ describe('wielokrotne powiązania zdań i limit 2 na słowo', () => {
     } finally {
       setHskDictForTest(null);
     }
+  });
+});
+
+describe('scalanie zduplikowanych słów i zdań (mergeDuplicateCards)', () => {
+  it('scala zduplikowane słowa i zdania (także z różnicą kropki), łącząc znaczenia, zestawy i postępy', async () => {
+    const w1 = await addWord(db, { hanzi: '学', pinyin: 'xue', meaningPl: 'uczyć się', topics: ['szkoła'], libraryId: 'anki' }, 10);
+    const w2 = await addWord(db, { hanzi: '学 ', pinyin: 'xué', meaningPl: 'studiować', extraMeanings: 'uczyć się; nauka', hskLevel: 1, topics: ['czasowniki'], libraryId: 'anki' }, 20);
+    const wOther = await addWord(db, { hanzi: '他', pinyin: 'tā', meaningPl: 'on', libraryId: 'anki' }, 30);
+
+    // Dwa duplikaty tego samego zdania (jedno bez kropki podpięte do w1, drugie z kropką podpięte do w2 i wOther)
+    const s1 = await addSentence(db, w1.id, { hanzi: '他是学生', pinyin: 'ta shi xuesheng', translationPl: 'On jest uczniem.' }, 100);
+    const s2 = await addSentence(db, w2.id, { hanzi: '他是学生。', pinyin: 'Tā shì xuésheng.', translationPl: 'He is a student.', extraWordIds: [wOther.id] }, 200);
+    // Osobne unikalne zdanie podpięte do duplikatu w2 (musi przejść na w1!)
+    const sUnique = await addSentence(db, w2.id, { hanzi: '我在学中文。', translationPl: 'Uczę się chińskiego.' }, 300);
+
+    const deckA = await createDeck(db, 'Talia A');
+    const deckB = await createDeck(db, 'Talia B');
+    await addWordsToDeck(db, deckA.id, [w1.id, w2.id]);
+    await addWordsToDeck(db, deckB.id, [w2.id]);
+
+    // Postępy na obu kopiach słowa i obu kopiach zdania
+    await recordAnswer(db, wordKey(w1.id), 'known', 'ses1', 1000);
+    await recordAnswer(db, wordKey(w2.id), 'known', 'ses2', 2000);
+    await setDifficult(db, wordKey(w2.id), true);
+
+    await recordAnswer(db, sentenceKey(s1.id), 'unknown', 'ses1', 1100);
+    await recordAnswer(db, sentenceKey(s2.id), 'known', 'ses2', 2100);
+
+    const preCounts = countDuplicateCards(await db.words.toArray(), await db.sentences.toArray());
+    expect(preCounts).toEqual({ duplicateWords: 1, duplicateSentences: 1, totalExtraCards: 2 });
+
+    const res = await mergeDuplicateCards(db);
+    expect(res).toEqual({
+      mergedWordGroups: 1,
+      removedWordDuplicates: 1,
+      mergedSentenceGroups: 1,
+      removedSentenceDuplicates: 1,
+    });
+
+    // Zostały tylko 2 unikalne słowa: 学 (w1) i 他 (wOther)
+    const wordsAfter = await db.words.toArray();
+    expect(wordsAfter).toHaveLength(2);
+    const mergedWord = await db.words.get(w1.id);
+    expect(mergedWord).toBeDefined();
+    expect(await db.words.get(w2.id)).toBeUndefined();
+    expect(mergedWord?.pinyin).toBe('xué'); // wybrano wersję z tonami
+    expect(mergedWord?.meaningPl).toBe('uczyć się');
+    expect(mergedWord?.extraMeanings).toBe('studiować; nauka'); // bez duplikatu „uczyć się”!
+    expect(mergedWord?.hskLevel).toBe(1);
+    expect(mergedWord?.topics.sort()).toEqual(['czasowniki', 'szkoła']);
+
+    // Zestawy przepięte bez duplikatów
+    expect((await decksOfWord(db, w1.id)).map((d) => d.name).sort()).toEqual(['Talia A', 'Talia B']);
+
+    // Postęp słowa zsumowany (1 + 1 = 2 known, difficult = true)
+    const wp = await getProgress(db, wordKey(w1.id));
+    expect(wp).toMatchObject({ knownCount: 2, unknownCount: 0, difficult: true, lastReviewedAt: 2000 });
+    expect(await db.progress.get(wordKey(w2.id))).toBeUndefined();
+
+    // Zdania: zostały 2 (scalone s1 oraz przepięte sUnique), oba należą do w1, a s1 ma też relację do wOther!
+    const sentsAfter = await db.sentences.toArray();
+    expect(sentsAfter).toHaveLength(2);
+    const mergedSent = await db.sentences.get(s1.id);
+    expect(mergedSent?.hanzi).toBe('他是学生。'); // zachowano ładniejszą wersję z kropką
+    expect(mergedSent?.pinyin).toBe('Tā shì xuésheng.');
+    expect(mergedSent?.translationPl).toBe('On jest uczniem.; He is a student.');
+    expect(mergedSent?.wordIds?.sort()).toEqual([w1.id, wOther.id].sort());
+    expect((await db.sentences.get(sUnique.id))?.wordId).toBe(w1.id);
+
+    // Postęp zdania zsumowany (1 unknown + 1 known)
+    const sp = await getProgress(db, sentenceKey(s1.id));
+    expect(sp).toMatchObject({ knownCount: 1, unknownCount: 1, streak: 1, lastReviewedAt: 2100 });
+    expect(await db.progress.get(sentenceKey(s2.id))).toBeUndefined();
+  });
+
+  it('przy podaniu libraryId scala wyłącznie w wybranej bibliotece, nie ruszając innej', async () => {
+    await addWord(db, { hanzi: '好', meaningPl: 'dobry', libraryId: 'private' }, 1);
+    await addWord(db, { hanzi: '好', meaningPl: 'good 1', libraryId: 'anki' }, 2);
+    await addWord(db, { hanzi: '好', meaningPl: 'good 2', libraryId: 'anki' }, 3);
+
+    const res = await mergeDuplicateCards(db, { libraryId: 'anki' });
+    expect(res.removedWordDuplicates).toBe(1);
+    expect(await db.words.count()).toBe(2); // 1 w Prywatnej + 1 scalone w Anki
   });
 });

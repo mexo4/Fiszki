@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fiszki-chinski-v9';
+const CACHE_NAME = 'fiszki-chinski-v10';
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg', './data/hsk.json'];
 
 self.addEventListener('install', (event) => {
